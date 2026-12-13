@@ -356,6 +356,7 @@ dsh-douyin-scroll/
 │   ├── credential.mjs                # Cookie 存取
 │   ├── notify.mjs                    # webhook + 报告摘要 + URL 脱敏
 │   ├── toast.mjs                     # Windows 通知（默认）
+│   ├── config-live.mjs               # 配置合并规则（settings.describe + config.json 外部修改）
 │   └── uvfetch.mjs                   # 机器上没有 uv/python 时自动下一份
 ├── prompts/
 │   ├── duty.md                       # 一轮的章程（判据 + 红线 + 报告格式）

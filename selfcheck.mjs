@@ -1359,7 +1359,7 @@ try {
     // 🔴 2026-10-26 凌晨根治：开关类字段以磁盘为准（宿主表单只是滞后的镜像）。
     //    病：每次插件重载，表单里旧的 chatWatch:false 会把内存刷停 ⇒ 盯梢静默断档
     //    （实测 54 秒空白，主人一句话漏在缝里）。
-    if (/diskWins: \['chatWatch', 'chatWatchTarget', 'chatWatchSessionId'\]/.test(idxM)) ok('开关类字段走磁盘优先（重载不再被宿主表单刷停）')
+    if (/const DISK_WINS = \[[^\]]*'chatWatch'[^\]]*'chatWatchTarget'[^\]]*'chatWatchSessionId'/.test(idxM)) ok('开关类字段走磁盘优先（重载不再被宿主表单刷停）')
     else bad('开关字段没走磁盘优先 —— 重载后 chatWatch 会被旧表单刷成 false，盯梢静默断档')
     /* 🔴🔴 2026-10-26 凌晨（主人：「如果是普通用户，他该怎么办，没那么聪明啊」）
      *  三道"普通人能自己活"的底线，少一条就得靠人盯着：

@@ -78,7 +78,7 @@ else warn(`schema 里还留着：${stillInSchema.join(', ')}`)
 console.log('\n【4】老用户的值不会被新默认值覆盖')
 // chatWatch 默认从 true 改成了 false（2026-10-26）。老用户磁盘上是 true，
 // 靠 DISK_WINS + intent 自愈保住 —— 这两条必须在。
-if (/const DISK_WINS = \['chatWatch', 'chatWatchTarget'\]/.test(src)) ok('chatWatch 走"磁盘优先"—— 新默认值不会覆盖老用户的值')
+if (/const DISK_WINS = \[[^\]]*'chatWatch'[^\]]*'chatWatchTarget'[^\]]*\]/.test(src)) ok('chatWatch 走"磁盘优先"—— 新默认值不会覆盖老用户的值')
 else bad('缺 DISK_WINS —— 新默认 false 会把老用户的 true 顶掉（他重启后发现不工作了）')
 if (/chatIntentFile/.test(src) && /wantOn/.test(src)) ok('有 intent 自愈 —— 老用户重启后开关自动恢复')
 else bad('缺 intent 自愈 —— 老用户重启后开关变关，以为坏了')

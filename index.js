@@ -347,6 +347,8 @@ export function apply(ctx, config) {
   }
   const stateDir = stateDirOf(ctx)
   const cfgFile = join(stateDir, 'config.json')
+  /** 开关/模式字段：磁盘优先（避免宿主里滞后的表单把盯梢刷停） */
+  const DISK_WINS = ['chatWatch', 'chatWatchTarget', 'chatWatchSessionId']
   /** Issue #23：上一次读到的 config.json mtime（外部手改检测） */
   let cfgMtimeSeen = null
   let cfgSelfWriteAt = 0
@@ -575,7 +577,7 @@ export function apply(ctx, config) {
       user: row.user || {},
       defaults: DEFAULTS,
       diskChanged: diskChanged || localWrite || cfgDiskAuthority,
-      diskWins: ['chatWatch', 'chatWatchTarget', 'chatWatchSessionId'],
+      diskWins: DISK_WINS,
     })
     return clampPatch(out)
   }

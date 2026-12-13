@@ -34,9 +34,12 @@
 - `node selfcheck.mjs`：**474 通过 / 0 失败**（干净克隆 471/0）
 - `tools/config-live-test.mjs`：9 通过 / 0 失败
 - `tools/pet-relay-test.mjs`：28 通过 / 0 失败（含指定会话 id 的两顶层会话测试）
+- `node tools/release-upgrade.cjs`：通过（老配置缺新字段、`DISK_WINS`、面板兜底全过）
 - **临时 DSH 实例实测**（隔离 profile，不动当前使用中的实例）：
-  - `dmPeers` 设 A/B/C → 移除 B → `GET /config` 返回 A/C；连点第 2、3 次不会重复
-  - 运行中改 `config.json`：`perDay` 5→16、`dmPeers` X/Y→Z/W → 下一轮 `GET /config` 读到新值
+  - 设置面板真实点击「移除」：`dmPeers` A/B/C → 点 B → 面板只剩 A/C，`GET /config` 也返回 A/C；再依次移除 A/C 到空，列表不复活
+  - API 对同一身份连续删 3 次：第 1 次 `ok:true` + `mutate`，第 2/3 次返回“列表里没有这个人”，不会重复
+  - 运行中改 `config.json`：`perDay` 5→16、`dmPeers` X/Y→Z/W、`atPeers` 改成新值 → 下一轮 `GET /config` 读到新值
+  - 两个真实 live 会话（`test-a` / `test-b`）：`deliverToSession` 指定每个 session id，各自只收到自己的消息（交叉检查均为 false，`ok:true`）
 - **负向验证**：分别拆掉 config-live 的覆盖判断 / diskChanged 重读 / sessionId 匹配，对应测试都会变红（#22 2 项、#23 1 项、#24 2 项）
 - `node --check` 全部改动文件过；面板渲染检查通过
 
