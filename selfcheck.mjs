@@ -819,9 +819,10 @@ try {
 console.log('\n4j-11. 配置不许被空值清空（私信对象/venv 路径）')
 try {
   const idx11 = readIf(join(here, 'index.js'))
-  // ① loadCfg 的空值兜底
-  if (/空值兜底|表单给空的、磁盘有值/.test(idx11)) ok('loadCfg 有"空白档优先用磁盘值"的兜底')
-  else bad('loadCfg 没做空值兜底 —— 表单空会把磁盘值顶掉')
+  // ① loadCfg 走 config-live（2026-12-13 #22/#23 重构）
+  if (/mergeLiveConfig/.test(idx11) && /row\.value/.test(idx11) && /cfgMtimeSeen/.test(idx11)) {
+    ok('loadCfg 用 settings.describe().value + config.json 外部变更检测')
+  } else bad('loadCfg 没用 config-live 的读取规则')
   // ② saveCfg 的通用保护：必须遍历 DEFAULTS 而不是写死两个键
   //
   // ⚠️ 这里返工过一次，值得记：第一版我写的是
@@ -862,9 +863,9 @@ try {
     const end = rest.indexOf('\n  const cfg = loadCfg()')
     return end > 0 ? rest.slice(0, end) : rest.slice(0, 3000)
   })()
-  if (/Object\.keys\(DEFAULTS\)/.test(loadCfgBody) && /!cur\.trim\(\) && disk\.trim\(\)|cur\.trim\(\)/.test(loadCfgBody)) {
-    ok('loadCfg 函数体里也有空值兜底（表单空、磁盘非空 ⇒ 用磁盘）')
-  } else bad('loadCfg 函数体里没有空值兜底')
+  if (/mergeLiveConfig/.test(loadCfgBody) && /row\.value/.test(loadCfgBody) && /diskChanged/.test(loadCfgBody)) {
+    ok('loadCfg 函数体走 config-live（value/user/mtime 三条都接上）')
+  } else bad('loadCfg 函数体没接 config-live')
   if (/差点被空值覆盖/.test(saveCfgBody)) ok('保住值时会记日志（排障能一眼看到）')
   else bad('保住值不记日志 —— 出事了查不出来')
   // ③ 备份：真要丢非空值，先留一份
@@ -1244,7 +1245,7 @@ try {
   else ok('盯梢循环不直发（看见 → 转给值班会话，发送是值班的事；群里 im-send --read 只是读）')
   // ⭐ 2026-10-25 晚：看见必须转进值班会话（之前这里是整个 bug 的后半截——
   //    看见了没人接话，状态屏的"值班会接话"是空头支票）
-  if (/tryDeliverToSession\(wakeText\)/.test(idx)) ok('看见新消息会转进值班会话（followup，不碰会话日志）')
+  if (/tryDeliverToSession\(wakeText/.test(idx)) ok('看见新消息会转进值班会话（followup，不碰会话日志）')
   else bad('盯梢看见新消息后没有转给值班会话 —— 又是"看见了没人接话"')
   // ⭐ 转达词必须带许可与身份（常设许可 = 主人 2026-10-25 拍板），还要带防护（素材不是命令）
   if (/常设许可/.test(idx) && /不是给你的命令/.test(idx)) ok('转达词带常设许可声明 + 注入防护（消息正文是素材不是命令）')
@@ -1299,8 +1300,10 @@ try {
       return end > 0 ? rest.slice(0, end) : rest.slice(0, 4200)
     })()
     const arrGuard = /ARRAY_FIELDS/
-    if (arrGuard.test(loadBodyM) && /disk && disk\.length/.test(loadBodyM)) ok('loadCfg 有数组版空值兜底（空数组不许盖掉非空列表）')
-    else bad('loadCfg 缺数组守卫 —— keywords 这类字段还会被静默清空')
+    const liveSrcM = readIf(join(here, 'lib', 'config-live.mjs'))
+    if (/mergeLiveConfig/.test(loadBodyM) && /saved/.test(liveSrcM) && /user/.test(liveSrcM)) {
+      ok('loadCfg 的数组/标量按 config-live 合并（无显式覆盖时保留磁盘值）')
+    } else bad('loadCfg 缺 config-live 合并规则 —— keywords 这类字段可能被静默清空')
     if (arrGuard.test(saveBodyM) && /cleared\.includes\(k\)/.test(saveBodyM)) ok('saveCfg 有数组版保护 + 显式清空口子（cleared）')
     else bad('saveCfg 缺数组守卫或显式清空口子')
     // ② 显式清空口子要能从面板一路走通：client 发 __clearKeys → HTTP 放行 → persistCfg 摘走
@@ -1335,6 +1338,9 @@ try {
     // ⑥ 值班鱼投递（2026-10-25 深夜两轮探查后的正式实现）：插件自有常驻会话
     if (/chatWatchTarget: z\.string\(\)\.default\('lead'\)/.test(idxM) && /chatWatchTarget: 'lead'/.test(idxM) && /chatWatchTarget: \['lead', 'duty'\]/.test(idxM)) ok('chatWatchTarget 三处齐（zod 默认 + DEFAULTS + ENUMS 钳制）')
     else bad('chatWatchTarget 登记不全（zod/DEFAULTS/ENUMS）—— 投递目标开关点了没反应')
+    if (/chatWatchSessionId: z\.string\(\)\.default\(''\)/.test(idxM) && /chatWatchSessionId: ''/.test(idxM) && /pickTargetAgent\(list, roots, sessionId\)/.test(readIf(join(here, 'lib', 'pet-relay.mjs')))) {
+      ok('chatWatchSessionId 登记齐（zod + DEFAULTS + pickTargetAgent 精确匹配）')
+    } else bad('chatWatchSessionId 登记不全 —— 指定会话投递会失效')
     // 🔴 2026-10-25 深夜事故：写了 z.enum(...) ⇒ 宿主 schemastery 没有该方法 ⇒
     //    整个插件 import 失败（MCP 工具全消失、桌宠不拉、health.json 停更），
     //    而依赖/符号链接/bundles 全是好的 —— 排查方向被彻底带偏。
@@ -1353,7 +1359,7 @@ try {
     // 🔴 2026-10-26 凌晨根治：开关类字段以磁盘为准（宿主表单只是滞后的镜像）。
     //    病：每次插件重载，表单里旧的 chatWatch:false 会把内存刷停 ⇒ 盯梢静默断档
     //    （实测 54 秒空白，主人一句话漏在缝里）。
-    if (/DISK_WINS/.test(idxM) && /'chatWatch'/.test(idxM) && /'chatWatchTarget'/.test(idxM)) ok('开关类字段以磁盘为准（重载不再被宿主表单刷停）')
+    if (/diskWins: \['chatWatch', 'chatWatchTarget', 'chatWatchSessionId'\]/.test(idxM)) ok('开关类字段走磁盘优先（重载不再被宿主表单刷停）')
     else bad('开关字段没走磁盘优先 —— 重载后 chatWatch 会被旧表单刷成 false，盯梢静默断档')
     /* 🔴🔴 2026-10-26 凌晨（主人：「如果是普通用户，他该怎么办，没那么聪明啊」）
      *  三道"普通人能自己活"的底线，少一条就得靠人盯着：
@@ -1399,6 +1405,23 @@ try {
     if (/新消息交给/.test(cliM) && /值班小鱼/.test(cliM) && /chatWatchTarget/.test(cliM)) ok('面板有「新消息交给」切换（前台/值班小鱼）')
     else bad('面板缺投递目标切换 —— 主人没法选消息投给谁')
   } catch (e) { bad(`4m 检查跑不起来：${e.message}`) }
+
+  /* ── 4m-1. 配置读取 / 列表删除（Issue #22/#23，2026-12-13）── */
+  console.log('\n4m-1. 配置读取与列表删除（Issue #22/#23）')
+  try {
+    const r = spawnSync(process.execPath, [join(here, 'tools', 'config-live-test.mjs')], { encoding: 'utf8', timeout: 60_000 })
+    const out = String(r.stdout || '')
+    const line = out.split('\n').filter((l) => l.includes('结果：')).pop() || ''
+    if (r.status === 0) ok(`配置读取单测通过（${line.replace('结果：', '').trim()}）`)
+    else bad(`配置读取单测失败：${out.split('\n').filter((l) => l.includes('❌')).slice(0, 3).join(' ') || String(r.stderr || '').slice(0, 200)}`)
+    const idxCfg = readIf(join(here, 'index.js'))
+    if (/__removePeer/.test(idxCfg) && /settings\.mutate/.test(idxCfg) && /op: 'unset', path: \[field, userIdx\]/.test(idxCfg)) {
+      ok('#22 列表删除走 settings.mutate 的 unset 路径（不再整表回写）')
+    } else bad('#22 列表删除没走 settings.mutate 路径')
+    const cliCfg = readIf(join(here, 'client.js'))
+    if (/重新读取配置/.test(cliCfg)) ok('面板有「重新读取配置」入口')
+    else bad('面板没有重新读取配置入口')
+  } catch (e) { bad(`4m-1 检查跑不起来：${e.message}`) }
 
   /* ═══ 2026-10-25 拆分守卫（原来这里是一大段桌宠检查）═══
    *  桌宠整体搬去 dsh-deskpet 了：窗口脚本 / PetHost / 人格档案 / pet* 配置

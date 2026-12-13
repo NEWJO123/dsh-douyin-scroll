@@ -823,7 +823,7 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
           ? h('div', { 'data-dy-sub': '', style: { color: tone || 'inherit', fontWeight: '500' } }, `👉 ${s.action}`)
           : null,
         h('div', { 'data-dy-sub': '', style: { opacity: '.7' } },
-          `每 ${sec} 秒看一眼「${s.to || '私信对象'}」· 走 ${s.via || 'http'} · 已看 ${s.checks || 0} 次 · 提醒过 ${s.notified || 0} 条${s.failStreak ? ` · 连续失败 ${s.failStreak} 次` : ''}`))
+          `至少每 ${sec} 秒看一眼「${s.to || '私信对象'}」· 投到 ${s.deliverTo || '自动（当前前台）'} · 走 ${s.via || 'http'} · 已看 ${s.checks || 0} 次 · 提醒过 ${s.notified || 0} 条${s.failStreak ? ` · 连续失败 ${s.failStreak} 次` : ''}`))
     }
 
     /**
@@ -1053,6 +1053,8 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
       // 「评论区 @ 提醒」（0.5.9）：开关 = 总闸，atPeers 多选 = 范围；会话列表只读一次
       // 聊天盯梢间隔的输入草稿（2026-10-24）
       const [cwSecDraft, setCwSecDraft] = React.useState(null)
+      // Issue #24：可投递的 DSH 会话列表（面板下拉用，不再让人手填裸 ID）
+      const [cwSessions, setCwSessions] = React.useState([])
       // dsh 入口路径（输入框草稿）—— 2026-10-23 加，见「出问题了？」卡片
       const [dshBinDraft, setDshBinDraft] = React.useState(null)
       // All hooks stay above the loading return. Only preferences and help collapse as cards.
@@ -1215,6 +1217,13 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
         attempt(0)
         return () => { alive = false; clearTimeout(retryTimer); controller.abort(); clearTimeout(timer) }
       }, [loadVersion])
+
+      // Issue #24：加载可投递的 DSH 会话（失败不阻塞面板，列表里只保留“自动”）
+      React.useEffect(() => {
+        let alive = true
+        jget('/agents').then((r) => { if (alive && r?.sessions) setCwSessions(r.sessions) }).catch(() => {})
+        return () => { alive = false }
+      }, [])
 
       const patch = async (p, label, feedbackArea) => {
         if (patchPending.current) return false
@@ -1426,6 +1435,14 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
         const seconds = Math.max(10, Math.min(Number(cwSecDraft) || 30, 300))
         if (await patch({ chatWatchSec: seconds }, '聊天检查间隔已保存')) setCwSecDraft(null)
       }
+      /** Issue #24：选择指定会话（空 = 自动/当前前台） */
+      const saveChatSession = async (id) => {
+        const clean = String(id || '').trim()
+        const body = clean
+          ? { chatWatchSessionId: clean }
+          : { chatWatchSessionId: '', __clearKeys: ['chatWatchSessionId'] }
+        await patch(body, clean ? '消息将投递到指定会话（找不到会退回前台）' : '消息投递改回自动（当前前台）')
+      }
 
       /** 0.5.5 私信对象列表：点选 = 追加进 dmPeers（去重），不再覆盖单值 */
       const pickPerson = async (p) => {
@@ -1467,14 +1484,30 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
 
       /** 0.5.5 把某人从列表里移除
        *  🔴 移除到「一个不剩」必须带 __clearKeys（空数组会被守卫保回磁盘旧值） */
-      const removePeer = async (idx) => {
-        const cur = Array.isArray(cfg.dmPeers) ? [...cfg.dmPeers] : []
-        if (!cur[idx]) return
-        const gone = cur.splice(idx, 1)[0]
-        await patch(cur.length
-          ? { dmPeers: cur }
-          : { dmPeers: [], __clearKeys: ['dmPeers'] },
-          `已把「${gone.nick || gone.sec_uid}」移出私信对象`)
+      /** Issue #22：按 sec_uid / 昵称定位，后端走 settings.mutate 的 unset 路径，
+       *  不再把 stale 的整个 dmPeers 数组回写（那会把被删项带回来）。 */
+      const removePeer = async (person) => {
+        if (!person || patchPending.current) return false
+        patchPending.current = true
+        setBusy('patch')
+        try {
+          const r = await jpost('/config', {
+            __removePeer: {
+              field: 'dmPeers',
+              peer: { nick: person.nick || '', sec_uid: person.sec_uid || '' },
+            },
+          })
+          if (!r?.ok || !r.config) throw new Error(r?.error || '没删掉')
+          setCfg(r.config)
+          saySending(`已把「${person.nick || person.sec_uid}」移出私信对象`, 'good')
+          return true
+        } catch (e) {
+          saySending('移除失败：' + String(e?.message || e), 'warn')
+          return false
+        } finally {
+          patchPending.current = false
+          setBusy('')
+        }
       }
 
       /* ── 最近一轮发生了什么 ── */
@@ -1907,12 +1940,23 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
               h('div', { 'data-dy-grow': '' }, h('h3', { id: 'dy-dm-heading' }, '私信接收人'),
                 h('p', { 'data-dy-send-note': '' }, '先分享卡片，再发送推荐理由。')),
               h('button', { 'data-dy-btn': '', 'aria-haspopup': 'dialog', disabled: Boolean(busy) || !st.loggedIn,
-                onClick: () => openRecipients('dm') }, dmPeers.length ? '管理接收人' : '选择接收人')),
+                onClick: () => openRecipients('dm') }, dmPeers.length ? '管理接收人' : '选择接收人'),
+              h('button', { 'data-dy-mini': '', disabled: Boolean(busy), title: '手动改过 config.json 时点这个',
+                onClick: async () => {
+                  setBusy('patch')
+                  try {
+                    const r = await jget('/config')
+                    if (!r?.config) throw new Error(r?.error || '读不到配置')
+                    setCfg(r.config)
+                    saySending('已重新读取 config.json', 'good')
+                  } catch (e) { saySending('重新读取失败：' + String(e?.message || e), 'warn') }
+                  finally { setBusy('') }
+                } }, '重新读取配置')),
             dmPeers.length ? h('div', { 'data-dy-send-peers': '', 'aria-label': '已选私信接收人' }, dmPeers.map((person, index) =>
               h('div', { key: person.sec_uid || person.nick, 'data-dy-send-peer': '' },
                 h('div', { 'data-dy-grow': '' }, h('strong', null, person.nick || person.sec_uid),
                   !person.sec_uid ? h('span', { 'data-dy-send-meta': '' }, ' · 群聊或未指定 ID') : null),
-                h('button', { 'data-dy-mini': '', 'aria-label': '移除私信接收人 ' + (person.nick || person.sec_uid), disabled: Boolean(busy), onClick: () => removePeer(index) }, '移除'))))
+                h('button', { 'data-dy-mini': '', 'aria-label': '移除私信接收人 ' + (person.nick || person.sec_uid), disabled: Boolean(busy), onClick: () => removePeer(person) }, '移除'))))
               : h('p', { 'data-dy-send-note': '' }, '尚未选择接收人，不会发送推荐私信。'),
             !st.loggedIn ? h('p', { 'data-dy-send-note': '' }, '先在「开始使用」登录，才能读取会话。') : null,
             dmPeers.some((person) => !person.sec_uid) ? h('div', { 'data-dy-send-notice': '' }, '群聊或未指定 ID 的会话可能无法送达。已观察到网页端群聊发出后，对方收不到；手机端正常，请核实后使用。') : null),
@@ -1936,7 +1980,7 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
           h('section', { 'data-dy-send-section': '', 'aria-labelledby': 'dy-chat-heading' },
             h('div', { 'data-dy-row': '' },
               h('div', { 'data-dy-grow': '' }, h('h3', { id: 'dy-chat-heading' }, '聊天模式'),
-                h('p', { 'data-dy-send-note': '' }, cfg.chatWatch ? `每 ${Math.max(10, Math.min(Number(cfg.chatWatchSec || 30), 300))} 秒检查新私信，交给${cfg.chatWatchTarget === 'duty' ? '值班小鱼' : '前台会话'}处理。` : '已关闭，暂不自动检查新私信。')),
+                h('p', { 'data-dy-send-note': '' }, cfg.chatWatch ? `至少每 ${Math.max(10, Math.min(Number(cfg.chatWatchSec || 30), 300))} 秒读一次新私信（定时器每 5 秒检查一次），交给${cfg.chatWatchTarget === 'duty' ? '值班小鱼' : '前台会话'}处理。` : '已关闭，暂不自动检查新私信。')),
               h(Switch, { label: '聊天模式', on: Boolean(cfg.chatWatch), disabled: Boolean(busy),
                 onChange: (value) => patch({ chatWatch: value }, value ? '聊天模式已开启' : '聊天模式已关闭') })),
             h('p', { 'data-dy-send-note': '' }, '独立于自动发送，接收所有新私信，不限于上方接收人。'),
@@ -1952,7 +1996,14 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
                   h('select', { id: 'dy-chat-target', 'data-dy-input': '', disabled: Boolean(busy), value: cfg.chatWatchTarget || 'lead',
                     onChange: (event) => patch({ chatWatchTarget: event.target.value }, '消息接收会话已保存') },
                     h('option', { value: 'lead' }, '前台会话'), h('option', { value: 'duty' }, '值班小鱼')),
-                  h('p', { 'data-dy-send-note': '', style: { gridColumn: '1 / -1' } }, '值班小鱼使用独立会话，不在时退回前台。')) : null,
+                  h('label', { htmlFor: 'dy-chat-session' }, '指定会话（可选）'),
+                  h('select', { id: 'dy-chat-session', 'data-dy-input': '', disabled: Boolean(busy), value: cfg.chatWatchSessionId || '',
+                    onChange: (event) => saveChatSession(event.target.value) },
+                    h('option', { value: '' }, '自动（当前前台）'),
+                    cfg.chatWatchSessionId && !cwSessions.some((s) => s.id === cfg.chatWatchSessionId)
+                      ? h('option', { value: cfg.chatWatchSessionId }, `当前指定：${cfg.chatWatchSessionId}`) : null,
+                    cwSessions.map((s) => h('option', { key: s.id, value: s.id }, `${s.title || s.id}（${String(s.id).slice(0, 8)}）`))),
+                  h('p', { 'data-dy-send-note': '', style: { gridColumn: '1 / -1' } }, '值班小鱼使用独立会话，不在时退回前台；指定会话找不到时也会退回前台并在状态里写明。')) : null,
                 cfg.chatWatch ? h(ChatWatchStatus, { key: 'cw-status' }) : null,
                 h('div', { 'data-dy-row': '' }, h('button', { 'data-dy-btn': '', disabled: Boolean(busy),
                   onClick: async () => {
@@ -1974,7 +2025,7 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
           onToggle: (person) => {
             if (recipientPicker === 'at') return toggleAt(person)
             const index = dmPeers.findIndex((peer) => person.sec_uid ? peer.sec_uid === person.sec_uid : peer.nick === person.nick && !peer.sec_uid)
-            return index >= 0 ? removePeer(index) : pickPerson(person)
+            return index >= 0 ? removePeer(person) : pickPerson(person)
           }, onReload: loadPeople, onClose: () => setRecipientPicker(''),
           feedback: busy === 'patch' ? '正在保存…' : msgArea === 'sending' ? msg : '' },
           recipientPicker === 'dm' ? h('details', { 'data-dy-send-details': '', 'data-dy-recipient-manual': '' },

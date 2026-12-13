@@ -145,6 +145,21 @@ console.log('\n4. 只送主会话，不送子代理');
   else bad('往子代理会话送了')
 }
 
+console.log('\n4b. Issue #24：指定会话 id 必须精确投递（两个顶层会话）');
+{
+  const a = fakeAgent({ id: 'session-a' })
+  const b = fakeAgent({ id: 'session-b' })
+  const agents = { list: () => [a.agent, b.agent], roots: () => [a.agent, b.agent] }
+  const r = deliverToSession({ text: '投给指定会话', agents, sessionId: 'session-a' })
+  if (r.ok && r.sessionId === 'session-a') ok('指定 session-a 时投给 session-a')
+  else bad('指定会话投错了：' + JSON.stringify(r))
+  if (a.rec.called === 1 && b.rec.called === 0) ok('另一个顶层会话没被打扰')
+  else bad(`a=${a.rec.called} / b=${b.rec.called}`)
+  const fallback = deliverToSession({ text: '找不到就退回', agents, sessionId: 'session-none' })
+  if (fallback.ok && fallback.sessionId === 'session-b') ok('指定 id 不存在时退回最近顶层（session-b）')
+  else bad('指定 id 不存在时没退回：' + JSON.stringify(fallback))
+}
+
 console.log('\n5. 措辞：不许骗主人说"他正在回你"');
 {
   const busy = relayLine(true, (a) => a[0])

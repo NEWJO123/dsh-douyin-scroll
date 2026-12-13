@@ -33,10 +33,11 @@ const hostDeps = await loadHostDeps()
 const z = hostDeps.z
 const defineTool = hostDeps.defineTool
 import { spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unwatchFile, watchFile, writeFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { WINDOWS, stateDirOf, readJson, readJsonLoose, writeJson, ensureHomeFiles, ensureCharter, charterPath, inWindow, dayKey, redactCookie } from './lib/state.mjs'
+import { mergeLiveConfig } from './lib/config-live.mjs'
 import { saveCookie, readCookie, hasCredential, credentialInfo, clearCredential, cookiePath } from './lib/credential.mjs'
 import { venvPython as venvPythonPath } from './lib/paths.mjs'
 import { sendWebhook, condense, maskUrl } from './lib/notify.mjs'
@@ -216,6 +217,8 @@ export const Config = !z ? undefined : z.object({
    *    而依赖、符号链接、bundles 全是好的 —— 排查方向完全被带偏。
    */
   chatWatchTarget: z.string().default('lead').extra('volatile', true),
+  /** 可选：把新消息投到指定会话 id（Issue #24）；留空 = 自动挑最近顶层 */
+  chatWatchSessionId: z.string().default('').extra('volatile', true),
   /**
    * ⭐⭐ 2026-10-25 深夜 拆分：**桌宠不再是这个插件的配置项了。**
    *
@@ -344,6 +347,12 @@ export function apply(ctx, config) {
   }
   const stateDir = stateDirOf(ctx)
   const cfgFile = join(stateDir, 'config.json')
+  /** Issue #23：上一次读到的 config.json mtime（外部手改检测） */
+  let cfgMtimeSeen = null
+  let cfgSelfWriteAt = 0
+  let cfgLocalWriteAt = 0
+  let cfgDiskAuthority = false
+  const cfgFileMtime = () => { try { return statSync(cfgFile).mtimeMs } catch { return 0 } }
   const collectorFile = join(stateDir, 'collector.json')
   const logFile = join(stateDir, 'duty.log')
   const outDir = join(stateDir, 'out')
@@ -393,7 +402,7 @@ export function apply(ctx, config) {
     dmPeers: [],
     // ⭐ 聊天模式（2026-10-26 主人改口：**默认关闭**，用户明确点开才工作）。
     //    ⚠️ DEFAULTS / zod 必须同步（漏改过 ⇒ 开关点了没反应）。
-    chatWatch: false, chatWatchSec: 30, chatWatchTarget: 'lead',
+    chatWatch: false, chatWatchSec: 30, chatWatchTarget: 'lead', chatWatchSessionId: '',
     // ⭐ 2026-10-25 拆分：7 个 pet* 字段全部搬去 dsh-deskpet 了，这里只留"要不要喂状态给它"
     //    🔴 2026-10-26 主人：「联动桌宠选项暂时不要出现」⇒ 默认还是 true（不影响老用户），
     //       但**面板上先不显示这个开关**（见 client.js 的 HIDE_PET_LINK）。
@@ -521,7 +530,6 @@ export function apply(ctx, config) {
     settingsRow = { at: t, row }
     return row
   }
-  const hostCfg = () => normalize(config, { ...DEFAULTS })
   const savedCfg = () => {
     const saved = readJson(cfgFile, {})
     const out = normalize(saved, { ...DEFAULTS })
@@ -543,64 +551,50 @@ export function apply(ctx, config) {
    *    不可能是主人"特意清空"——真要清空，面板给的是显式的清除按钮，
    *    那种情况我们会显式带 `{ dmTo: '', dmToId: '' }` 走 patch，而不是靠"没填"。
    */
+  /**
+   * 配置读取（2026-12-13 按 DSH 官方 settings API 重写，Issue #22/#23）：
+   *   - settings.describe().value 是**实际生效值**，user 是用户显式覆盖；
+   *   - config.json 是插件自己的持久层，外部手改时按 mtime 整份优先；
+   *   - 不再把 apply(ctx, config) 的静态 config 当“当前的活值”。
+   */
   const loadCfg = () => {
     const saved = savedCfg()
-    const row = settingsDesc()
+    const mtime = cfgFileMtime()
+    const diskChanged = cfgMtimeSeen !== null && mtime !== cfgMtimeSeen
+    const localWrite = cfgLocalWriteAt > 0 && Date.now() - cfgLocalWriteAt < 3000
+    cfgMtimeSeen = mtime
+    if (diskChanged) log('配置：检测到 config.json 被外部修改，已按磁盘值重读（Issue #23）')
+    if (diskChanged) cfgDiskAuthority = true
+    // fresh=true：不吃 3 秒 describe 缓存，拿到 settings.update/mutate 之后的最新值
+    const row = settingsDesc(true)
     if (!row) return clampPatch(saved)
-    const user = row.user || {}
-    const out = { ...hostCfg() }
-    for (const k of Object.keys(DEFAULTS)) if (user[k] === undefined) out[k] = saved[k]
-    // host 那层退回默认值、而 config.json 里有非默认值时，以 config.json 为准
-    const same = (a, b) => { try { return JSON.stringify(a) === JSON.stringify(b) } catch { return a === b } }
-    for (const k of Object.keys(DEFAULTS)) {
-      if (saved[k] === undefined) continue
-      if (same(out[k], DEFAULTS[k]) && !same(saved[k], DEFAULTS[k])) out[k] = saved[k]
-    }
-    /**
-     * 🔴🔴🔴 2026-10-26 凌晨根治（今晚踩了第 4 次，不能再靠人肉拨回来）：
-     *   **开关类字段一律以磁盘为准，宿主表单只是镜像。**
-     *
-     *   病：每次插件重载，宿主设置表单里存着的旧 `chatWatch: false` 会被当成
-     *   "用户的意思"合并进内存 ⇒ 盯梢静默停掉。实测 15:38:16 重载后停到
-     *   15:39:10（54 秒），主人那句「怎样现在」正好落进这条缝里——不是没回，
-     *   是压根没看见。
-     *
-     *   为什么该以磁盘为准：这些字段只有两条写路（面板 patch / MCP douyin_config），
-     *   两条都走 saveCfg 落盘；宿主表单那份是 saveCfgHost 顺手同步的备份，
-     *   **它天生滞后**（表单刷新时机由 DSH 决定，不由我们）。拿滞后的镜像
-     *   去覆盖新写进磁盘的真值，方向是反的。
-     *
-     *   ⚠️ 只罩"开关/模式"这类原子字段，别扩大到数值阈值（perDay 之类主人可能
-     *   直接改表单，那些仍按原合并规则走）。
-     */
-    const DISK_WINS = ['chatWatch', 'chatWatchTarget']
-    for (const k of DISK_WINS) {
-      if (saved[k] === undefined) continue
-      if (!same(out[k], saved[k])) {
-        out[k] = saved[k]
-        // 只在"表单和磁盘不一致"时记一笔，正常情况不刷日志
-        log(`配置：${k} 以磁盘为准（表单=${JSON.stringify(user[k] ?? out[k])} → 磁盘=${JSON.stringify(saved[k])}）`)
-      }
-    }
-    // ⭐ 空值兜底（本次事故的补丁）：字符串字段，表单给空的、磁盘有值 ⇒ 用磁盘
-    for (const k of Object.keys(DEFAULTS)) {
-      if (typeof DEFAULTS[k] !== 'string') continue
-      const cur = String(out[k] ?? '')
-      const disk = String(saved[k] ?? '')
-      if (!cur.trim() && disk.trim()) out[k] = saved[k]
-    }
-    // ⭐ 数组版空值兜底（2026-10-25 晚追加）：同一条规矩罩住数组字段。
-    //    keywords 就是这么从「猫、美食、搞笑」变成 [] 的 —— 表单/patch 给空数组，
-    //    磁盘上的非空列表被静默顶掉，连笔迹都没有。
-    for (const k of ARRAY_FIELDS) {
-      const cur = Array.isArray(out[k]) ? out[k] : null
-      const disk = Array.isArray(saved[k]) ? saved[k] : null
-      if (cur && !cur.length && disk && disk.length) out[k] = saved[k]
-    }
+    const live = normalize(row.value || {}, { ...DEFAULTS })
+    const out = mergeLiveConfig({
+      saved,
+      live,
+      user: row.user || {},
+      defaults: DEFAULTS,
+      diskChanged: diskChanged || localWrite || cfgDiskAuthority,
+      diskWins: ['chatWatch', 'chatWatchTarget', 'chatWatchSessionId'],
+    })
     return clampPatch(out)
   }
   const cfg = loadCfg()
   const refreshCfg = () => { Object.assign(cfg, loadCfg()) }
+  /* Issue #23：config.json 是插件私有文件，DSH 不会替我们热加载。
+   * 用 1 秒轮询 mtime（fs.watchFile 在 Windows 上比 fs.watch 稳），变化就 refresh；
+   * 自己 saveCfg 写盘时已把 cfgMtimeSeen 记成新值，不会自触发整份重读。 */
+  try {
+    const cfgWatchListener = (curr, prev) => {
+      if (!curr || !prev) return
+      if (curr.mtimeMs === prev.mtimeMs && curr.size === prev.size) return
+      // 自己 saveCfg 写盘后的 2 秒内不重读，避免读到自己写一半的中间态
+      if (Date.now() - cfgSelfWriteAt < 2000) return
+      refreshCfg()
+    }
+    watchFile(cfgFile, { interval: 1000 }, cfgWatchListener)
+    ctx.effect(() => () => unwatchFile(cfgFile, cfgWatchListener), 'douyin-duty: 配置热加载')
+  } catch (e) { log(`配置热加载没起来（不影响手改后点重新读取）：${e?.message ?? e}`) }
 
   /* ── 0.5.5 私信对象列表（dmPeers）：一次性迁移 + 取人助手 ─────────────────
    * 主人 2026-10-26 定的 设计：
@@ -764,6 +758,11 @@ export function apply(ctx, config) {
       }
     } catch (e) { log(`配置备份失败（不影响写入）：${e?.message ?? e}`) }
     writeJson(cfgFile, cfg)
+    // 自己写的盘：把 mtime 记为“已看过”，避免 watcher/loadCfg 误判成外部修改
+    cfgMtimeSeen = cfgFileMtime()
+    cfgSelfWriteAt = Date.now()
+    cfgLocalWriteAt = Date.now()
+    cfgDiskAuthority = true
     /**
      * ⭐ 记住"用户想让开关开着吗"（2026-10-26 凌晨）。
      *   挂载自愈只看这份 intent，不看 config.json —— 因为 config.json 会被
@@ -4014,6 +4013,7 @@ let transientRetries = 0
         ...cwState, ts: Date.now(), on: Boolean(cfg.chatWatch),
         sec: Math.max(10, Math.min(Number(cfg.chatWatchSec || 30), 300)),
         to: dmPeersOf().map((p) => p.nick || p.sec_uid.slice(0, 10)).join('、') || '',
+        deliverTo: cwState.deliverTo || '',
         via: 'http（不启浏览器）',
       }, null, 1), 'utf8')
     } catch { /* 状态写不进也不能出事 */ }
@@ -4082,7 +4082,7 @@ let transientRetries = 0
           `所以**绝对不要**用 douyin_dm/im-send 往这个群里发任何东西；真要回话就douyin_dm 私聊那个人，或者记下来等主人在的时候说。）`,
         ].join('\n')
         try {
-          const w = cfg.chatWatchTarget === 'duty' ? await deliverToDutyFish(gtext) : await tryDeliverToSession(gtext)
+          const w = cfg.chatWatchTarget === 'duty' ? await deliverToDutyFish(gtext) : await tryDeliverToSession(gtext, { sessionId: cfg.chatWatchSessionId })
           cwWrite({ lastCheckAt: Date.now(), lastResult: w && w.ok ? 'ok_new' : 'error', lastError: w && w.ok ? '' : String((w && w.reason) || '转达失败').slice(0, 100), lastNewText: String(fresh[fresh.length - 1].text || '').slice(0, 40), toast: w && w.ok ? `群「${nick}」的 ${fresh.length} 条已转给值班` : '群消息看见了但没转出去' })
         } catch (e) {
           cwWrite({ lastCheckAt: Date.now(), lastResult: 'error', lastError: '群转达失败：' + String(e?.message ?? e).slice(0, 100) })
@@ -4215,12 +4215,12 @@ let transientRetries = 0
         if (!wake.ok) {
           // 退回前台 —— 消息不能因为我这边模式选错而没人接
           chatWatchLog(`值班鱼不在（${wake.reason}）—— 退回前台会话`)
-          wake = await tryDeliverToSession(wakeText)
+          wake = await tryDeliverToSession(wakeText, { sessionId: cfg.chatWatchSessionId })
           via = '前台'
           fellBack = true
         }
       } else {
-        wake = await tryDeliverToSession(wakeText)
+        wake = await tryDeliverToSession(wakeText, { sessionId: cfg.chatWatchSessionId })
         via = '前台'
       }
       if (wake && wake.ok) {
@@ -4237,7 +4237,8 @@ let transientRetries = 0
         toastState = `⚠️ 看见了但没能叫醒：${(wake && wake.reason) || '原因未知'}（消息已记进 chat-watch.log，不会丢）`
         chatWatchLog(`⚠️ 转给${via}失败：${(wake && wake.reason) || '原因未知'}`)
       }
-      cwWrite({ lastCheckAt: Date.now(), lastResult: 'ok_new', lastError: '', lastNewAt: theirs[theirs.length - 1].at, lastNewText: theirs[theirs.length - 1].text.slice(0, 40), toast: toastState })
+      cwWrite({ lastCheckAt: Date.now(), lastResult: 'ok_new', lastError: '', lastNewAt: theirs[theirs.length - 1].at, lastNewText: theirs[theirs.length - 1].text.slice(0, 40), toast: toastState,
+        deliverTo: (wake && wake.ok) ? (wake.sessionId || wake.target || '前台') : '' })
       } // ⭐ 0.5.5 多人巡检循环结束（每个「听他的话」的人各走一遍）
     } catch (e) {
       chatWatchLog(`这一拍出错（已兜住）：${e?.message ?? e}`)
@@ -4330,8 +4331,9 @@ let transientRetries = 0
   } catch { /* 定时器起不来就算了，报号不是命脉 */ }
 
   try {
-    // ⚠️ 5 秒醒一次（原来 10 秒）：真正读取频率仍由 chatWatchSec 决定，
-    //    但故障后「15 秒内自动重试」需要更细的节拍才落得准（普通人不会去点重试）。
+    // ⚠️ 定时器每 5 秒醒一次（原来 10 秒）—— 这只是「要不要读」的检查节拍；
+    //    真正读取间隔 ≥ chatWatchSec（10–300 秒，默认 30），
+    //    故障后「15 秒内自动重试」也靠这个细节拍才落得准（普通人不会去点重试）。
     const cw = setInterval(() => { chatWatchTick() }, 5_000)
     cw.unref?.()
     ctx.effect(() => () => clearInterval(cw), 'douyin-duty: 聊天盯梢')
@@ -4460,13 +4462,13 @@ let transientRetries = 0
    *   ② 只送顶层会话（子代理的会话没人读）
    *   ③ 送进去了也不能说"他马上回答你" —— 她的台词只到"我把话带过去了"
    */
-  const tryDeliverToSession = async (text) => {
+  const tryDeliverToSession = async (text, opts = {}) => {
     try {
       const agents = (() => { try { return ctx.get('agents') } catch { return null } })()
       const mk = await loadLlmCreateUserMessage().catch(() => null)
-      const r = deliverToSession({ text, agents, createUserMessage: mk || undefined })
+      const r = deliverToSession({ text, agents, createUserMessage: mk || undefined, sessionId: opts.sessionId || '' })
       if (r.ok) {
-        log(`桌宠对话[投递·${r.mode}]：${String(text).slice(0, 30)} → agent ${r.sessionId}（${r.runningNow ? '他这轮在跑，排到下一轮' : '已排队，下一轮就读'}）`)
+        log(`桌宠对话[投递·${r.mode}]：${String(text).slice(0, 30)} → agent ${r.sessionId}${opts.sessionId ? `（指定 ${opts.sessionId}）` : ''}（${r.runningNow ? '他这轮在跑，排到下一轮' : '已排队，下一轮就读'}）`)
       } else {
         log(`桌宠对话[投递失败]：${r.reason}`)
       }
@@ -5256,10 +5258,65 @@ let transientRetries = 0
         pickedToday: countPickedToday(), perDay: Number(cfg.perDay || 0) })
     }
     if (req.method === 'GET' && path === '/api/douyin-duty/config') {
+      // Issue #23：面板「重新读取配置」和打开设置都先看磁盘有没有被外部改过
+      refreshCfg()
       return sendJson(res, 200, { ok: true, config: cfg, windows: WINDOWS, home: stateDir })
     }
     if (req.method === 'POST' && path === '/api/douyin-duty/config') {
       const body = await readBody(req)
+      /**
+       * Issue #22：列表删除走单独的路径操作，不把 stale 的整个数组回写。
+       * 官方 settings.mutate 的 unset 数组索引会移除该元素（见 dsh-settings 文档）。
+       */
+      if (body.__removePeer && typeof body.__removePeer === 'object') {
+        const field = body.__removePeer.field === 'atPeers' ? 'atPeers' : 'dmPeers'
+        const peer = body.__removePeer.peer || {}
+        const row = settingsDesc(true)
+        const live = normalize(row?.value || cfg, { ...DEFAULTS })
+        const list = Array.isArray(live[field]) ? live[field] : []
+        const match = (p) => peer.sec_uid
+          ? String(p?.sec_uid || '') === String(peer.sec_uid)
+          : !p?.sec_uid && String(p?.nick || '') === String(peer.nick || '')
+        const idx = list.findIndex(match)
+        if (idx < 0) return sendJson(res, 200, { ok: false, error: '列表里没有这个人，刷新后再试' })
+        const next = list.slice()
+        next.splice(idx, 1)
+        const cleared = next.length ? [] : [field]
+        saveCfg({ [field]: next }, { cleared })
+        let host = { ok: true, mode: 'local' }
+        try {
+          if (row?.ns && typeof ctx.settings?.mutate === 'function') {
+            const userList = Array.isArray(row.user?.[field]) ? row.user[field] : null
+            const userIdx = userList ? userList.findIndex(match) : -1
+            if (userIdx >= 0) {
+              try {
+                await ctx.settings.mutate(row.ns, [{ op: 'unset', path: [field, userIdx] }], row.revision)
+                host = { ok: true, mode: 'mutate' }
+              } catch (eMutate) {
+                // DSH 版本或状态不允许 path unset 时，退回整组替换（官方 update 对数组是替换）
+                if (typeof ctx.settings?.update === 'function') {
+                  await ctx.settings.update(row.ns, { [field]: next }, row.revision)
+                  host = { ok: true, mode: 'update-fallback' }
+                } else throw eMutate
+              }
+            } else if (typeof ctx.settings?.update === 'function') {
+              await ctx.settings.update(row.ns, { [field]: next }, row.revision)
+              host = { ok: true, mode: 'update' }
+            } else {
+              host = { ok: false, error: 'DSH settings.update 不可用' }
+            }
+          } else if (row?.ns && typeof ctx.settings?.update === 'function') {
+            await ctx.settings.update(row.ns, { [field]: next }, row.revision)
+            host = { ok: true, mode: 'update' }
+          } else {
+            host = { ok: false, error: 'DSH settings 服务不可用' }
+          }
+        } catch (e) {
+          host = { ok: false, error: String(e?.message ?? e) }
+        }
+        log(`列表删除：${field} 移除 ${peer.nick || peer.sec_uid || '?'}（DSH 那边${host.ok ? '已同步：' + host.mode : '没写成：' + host.error}）`)
+        return sendJson(res, 200, { ok: true, config: cfg, host })
+      }
       const patch = {}
       for (const k of Object.keys(DEFAULTS)) if (k in body) patch[k] = body[k]
       // ⭐ 显式清空口子要放行（不是配置字段，persistCfg 会摘走）——不然面板的
@@ -5326,6 +5383,21 @@ let transientRetries = 0
         return sendJson(res, 200, { ok: true, logged_in: true, account: acc, cached: false })
       } catch (e) {
         return sendJson(res, 200, { ok: false, logged_in: true, account: cachedGood ? cached : null, error: String(e?.message ?? e) })
+      }
+    }
+
+    /* ── ⭐ 聊天模式：可投递的 DSH 会话（Issue #24，面板下拉选） ── */
+    if (req.method === 'GET' && path === '/api/douyin-duty/agents') {
+      try {
+        const agents = ctx.get('agents')
+        const list = (typeof agents?.list === 'function' ? agents.list() : []) || []
+        const sessions = list.map((a) => ({
+          id: String(a?.id || a?.session?.id || a?.session?.header?.id || ''),
+          title: String(a?.session?.header?.title || a?.title || a?.name || '').slice(0, 80),
+        })).filter((s) => s.id)
+        return sendJson(res, 200, { ok: true, sessions })
+      } catch (e) {
+        return sendJson(res, 200, { ok: false, error: String(e?.message ?? e), sessions: [] })
       }
     }
 
