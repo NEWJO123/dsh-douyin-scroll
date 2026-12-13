@@ -9,6 +9,23 @@
 
 ---
 
+## 0.7.11 — 2026-12-13（配置读取 / 列表删除 / 聊天投递）
+
+- **列表删除不再“越删越多”**（Issue #22 · @9527ttt）：配置读取改用
+  `settings.describe().value`（实际生效值）+ `user`（显式覆盖）的官方语义，
+  不再把 `apply(ctx, config)` 的静态快照当活值；删除私信对象改为把身份传给后端，
+  优先走 `settings.mutate({ op:'unset', path:['dmPeers', index] })` 的路径操作，
+  不再把 stale 的整个数组回写。新增 `tools/config-live-test.mjs` 9 项回归。
+- **手改 config.json 立即生效**（Issue #23 · @9527ttt）：`loadCfg` 增加 mtime
+  检测 + `fs.watchFile`（1 秒）；外部修改整份按磁盘重读，自写盘忽略一次防回环；
+  面板「私信接收人」旁加「重新读取配置」。
+- **chatWatch 投递目标可指定**（Issue #24 · @9527ttt）：新增可选
+  `chatWatchSessionId`，面板从 live 会话下拉选择；`pickTargetAgent` 按会话 id
+  精确匹配，找不到才退回最近顶层；状态屏显示实际 `deliverTo`。
+  注释/文案改为真实语义：5 秒只是检查节拍，读取间隔 ≥ `chatWatchSec`（10–300 秒）。
+- 自检 474 通过 / 0 失败（干净克隆 471）；负向验证：拆掉 `mutate` 路径 /
+  mtime 重读 / sessionId 匹配，对应测试都会变红。
+
 ## 0.7.10 — 2026-11-13（发送可靠性收尾：回读确认 ×2 / 群发言人 / 发布按钮对齐）
 
 - **群消息带发言人昵称**（收衍生仓库 [kHolmesXX/dsh-fish_live_in_douyin](https://github.com/kHolmesXX/dsh-fish_live_in_douyin) fish.11 的做法）：
