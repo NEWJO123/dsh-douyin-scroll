@@ -2145,6 +2145,15 @@ try {
   const hasVerifyProbe = /短信验证码/.test(qr) && /滑块\/拼图/.test(qr) && /verifyKinds|verifyKinds\.length|verify:/.test(qr)
   if (hasVerifyProbe) ok('qr-login.mjs 会识别「卡在验证」并说清卡在哪一步（短信 / 滑块 / 新设备）')
   else bad('qr-login.mjs 只看 cookie —— 用户卡在验证页时只会被告知「还没扫」')
+  // ⚠️ 2026-12-15 真机踩到：登录弹层自带「验证码登录」选项卡，裸匹配「验证码」会把
+  //    "还没扫码"误报成"已经卡在短信验证"。必须先用「扫码登录 / 扫一扫」这一档把误报挡掉。
+  if (/qrTab/.test(qr) && /!qrTab/.test(qr)) ok('验证类识别会先排除「扫码登录」档（不再把没扫码误报成卡验证）')
+  else bad('验证类识别没排除「扫码登录」档 —— 没扫码时会误报"已经卡在短信验证"')
+  // ⚠️ 同一天：浏览器没开时 check/shot/watch 打印完「还没开」还会往下跑，cdpTargets
+  //    再抛一次 ⇒ 一屏堆栈、退出码也乱。必须用 else 收住。
+  const noFallThrough = /if \(!\(await loginBrowserUp\(\)\)\)[\s\S]{0,260}else\s*\{/.test(qr)
+  if (noFallThrough) ok('浏览器没开时 check 会停在那一步（不再往下抛未捕获异常）')
+  else bad('check/shot 在浏览器没开时还会继续往下跑 —— 会甩一屏堆栈')
 } catch (e) { bad(`装机流程检查失败：${e.message}`) }
 
 /* ── 6. 外部工具（可选） ── */

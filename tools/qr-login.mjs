@@ -486,17 +486,26 @@ async function doCheck() {
       const probe = await c.ev(`(function(){
         var t = (document.body && document.body.innerText || '').replace(/\\s+/g,' ');
         var has = function(k){ return t.indexOf(k) >= 0 };
-        var sms = has('验证码') || has('短信验证') || has('获取验证码') || has('后四位');
+        // 🔴 2026-12-15 实测踩到：登录弹层本身就有「验证码登录」这个**选项卡**，
+        //    裸匹配 '验证码' 会在"还没扫码"时误报成"已经卡在短信验证"。
+        //    所以只要页面上还看得见「扫码登录 / 扫一扫」这一档，就说明**还没扫**，
+        //    这时一律不报验证类。
+        var qrTab = has('扫码登录') || has('扫一扫') || has('打开「抖音APP」')
+          || !!document.querySelector('canvas,[class*="qrcode"],[class*="qr-code"]');
+        var sms = has('获取验证码') || has('短信验证') || has('后四位')
+          || has('输入验证码') || has('验证码已发送');
         var slide = has('拖动') || has('滑块') || has('请完成下方验证') || has('安全验证')
           || !!document.querySelector('[class*="captcha"],[id*="captcha"],[class*="slide-verify"]');
         var device = has('新设备') || has('换设备') || has('设备验证') || has('身份验证');
         var needPhone = has('绑定手机') || has('手机号');
         var kinds = [];
-        if (sms) kinds.push('短信验证码');
-        if (slide) kinds.push('滑块/拼图');
-        if (device) kinds.push('新设备确认');
-        if (needPhone) kinds.push('绑定手机号');
-        return JSON.stringify({ kinds: kinds, head: t.slice(0, 220) });
+        if (!qrTab) {
+          if (sms) kinds.push('短信验证码');
+          if (slide) kinds.push('滑块/拼图');
+          if (device) kinds.push('新设备确认');
+          if (needPhone) kinds.push('绑定手机号');
+        }
+        return JSON.stringify({ kinds: kinds, qrTab: qrTab, head: t.slice(0, 220) });
       })()`)
       const p = JSON.parse(probe || '{}')
       verifyKinds = p.kinds || []
@@ -536,9 +545,13 @@ if (cmd === 'start') {
 }
 if (cmd === 'shot') {
   PORT = PORT || await discoverQrPort()
+  // 🔴 浏览器没开时只报「还没开」就结束 —— 以前这里会继续往下跑，
+  //    于是 cdpTargets 再抛一次未捕获异常（stderr 一屏堆栈，退出码也变了）。
   if (!(await loginBrowserUp())) { console.log(NOT_UP_MSG); process.exitCode = 2 }
-  const f = await shoot('login-qr')
-  console.log(JSON.stringify({ ok: true, qr: f }, null, 2))
+  else {
+    const f = await shoot('login-qr')
+    console.log(JSON.stringify({ ok: true, qr: f }, null, 2))
+  }
 }
 
 if (cmd === 'check') {
@@ -547,9 +560,11 @@ if (cmd === 'check') {
     console.log(JSON.stringify({ ok: false, up: false, error: '登录用的浏览器还没开', hint: NOT_UP_MSG }, null, 2))
     process.exitCode = 2
   }
-  const r = await doCheck()
-  console.log(JSON.stringify({ ...r, up: true, port: PORT }, null, 2))
-  process.exitCode = r.ok ? 0 : 2
+  else {
+    const r = await doCheck()
+    console.log(JSON.stringify({ ...r, up: true, port: PORT }, null, 2))
+    process.exitCode = r.ok ? 0 : 2
+  }
 }
 
 /**
@@ -560,13 +575,14 @@ if (cmd === 'check') {
 if (cmd === 'watch') {
   const maxSec = Math.max(10, Math.min(Number(process.argv[3] || process.env.QR_WATCH_SEC || 120), 600))
   PORT = PORT || await discoverQrPort()
-  if (!(await loginBrowserUp())) {
+  const up = await loginBrowserUp()
+  if (!up) {
     console.log(JSON.stringify({ ok: false, up: false, error: '登录用的浏览器还没开', hint: NOT_UP_MSG }, null, 2))
     process.exitCode = 2
   }
-  const deadline = Date.now() + maxSec * 1000
   let last = null
-  while (Date.now() < deadline) {
+  const deadline = Date.now() + maxSec * 1000
+  while (up && Date.now() < deadline) {
     try {
       last = await doCheck()
       if (last.ok) {
@@ -580,7 +596,7 @@ if (cmd === 'watch') {
     }
     await sleep(2000)
   }
-  if (!last || !last.ok) {
+  if (up && (!last || !last.ok)) {
     console.log(JSON.stringify({
       ok: false, timeout: true,
       verify: last?.verify || [],
@@ -624,4 +640,3 @@ if (cmd === 'close') {
     process.exitCode = 1
   }
 }
-
