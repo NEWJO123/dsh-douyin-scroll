@@ -19,12 +19,25 @@
 - **浏览器没开时 check / shot / watch 不再甩一屏堆栈**：原来打印完「登录用的浏览器
   还没开」还继续往下跑，`cdpTargets()` 再抛一次未捕获异常（退出码也变成 13）。
   现在用 `else` 收住，只回结构化 JSON + 退出码 2。
-- 新增两条自检守卫（验证误报、check 不再下坠）；`node selfcheck.mjs` 476 通过 / 0 失败。
+- **新版登录弹层的二维码能抓到了**：抖音把二维码换成
+  `<img class="随机hash" src="data:image/png;base64,...">`（178×178，无 qrcode 类名、
+  无 alt）⇒ 旧选择器永远 `no_qr_element`，面板只能让人「看那个窗口」。现在按
+  「data:image + 在登录弹层里（class 含 login 或祖先文字含扫码登录/扫一扫）+ 尺寸像二维码」
+  兜底；实测 `start` 返回 `ok:true`、`qr` 落盘 213×213 PNG，读图确认是抖音登录码。
+- **浏览器活着但页面连不上时 check/shot 也回结构化 JSON**（原来会抛未捕获异常）。
+- 新增四条自检守卫（验证误报、check 不再下坠、二维码 data:image 兜底、check/shot 安全收口）；
+  `node selfcheck.mjs` 478 通过 / 0 失败。
 - 真机复核（Windows + Edge 148，隔离的家目录，不碰正在用的实例）：
   - `start` 用 Edge 出窗口（12–14 秒，`panel_ready` / `front` 正常）
   - `check` 能按 profile 路径找到 Edge 窗口（端口 9374），未登录时 verify `[]`
   - `shot` 出 PNG；`watch` 超时提示正确；`close` 走 CDP 正常关（进程清零）
   - `lib/chrome.mjs ensureChrome()` 用 Edge 起无头（9334，Browser=Edg/148），第二次调 reused
+  - 全流程：无头 Edge 占 profile ⇒ `start` 报 `conflict: profile_in_use`（pid 命中）
+    → `close` 经 CDP 关掉（进程清零）→ `start` 出有头 Edge（9374，`panel_ready` / `front`）
+    → 再 `start` 复用同一窗口（`reused:true`）→ `check` 返回 `up:true` / `verify:[]`
+    → `shot` 出 PNG → `close` 关闭
+  - 合成页面验证验证类识别：扫码弹层 → `[]`；真短信 → `["短信验证码"]`；
+    真滑块 → `["滑块/拼图"]`；真新设备 → `["新设备确认"]`
 
 ## 0.7.11 — 2026-12-13（配置读取 / 列表删除 / 聊天投递）
 

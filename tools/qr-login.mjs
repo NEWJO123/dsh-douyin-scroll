@@ -383,6 +383,20 @@ async function runStart() {
     try {
       const box = await c.ev(`(function(){
         var nodes = Array.prototype.slice.call(document.querySelectorAll('canvas,[class*="qrcode"] img,[class*="qr-code"] img,img[alt*="二维码"]'));
+        // 2026-12-18 实测：抖音新版登录弹层的二维码是 <img class="随机hash" src="data:image/png;base64,...">（178x178），
+        // 没有任何 qrcode 语义类名 / alt ⇒ 旧选择器永远抓不到（no_qr_element:true，面板只能让人看窗口）。
+        // 兜底：data:image 的 img，只要在登录弹层里（class 含 login 或祖先文字含「扫码登录/扫一扫」）且尺寸像二维码就收。
+        var inLoginArea = function(e){
+          if (e.closest('[class*="login"],[class*="Login"]')) return true;
+          for (var p = e.parentElement, d = 0; p && d < 8; p = p.parentElement, d++) {
+            var t = String(p.innerText || '');
+            if (t.indexOf('扫码登录') >= 0 || t.indexOf('扫一扫') >= 0) return true;
+          }
+          return false;
+        };
+        Array.prototype.slice.call(document.querySelectorAll('img[src^="data:image/"]')).forEach(function(e){
+          if (nodes.indexOf(e) < 0 && inLoginArea(e)) nodes.push(e);
+        });
         var hit = nodes.find(function(e){var r=e.getBoundingClientRect(); return e.offsetParent !== null && r.width >= 80 && r.height >= 80 && r.width < 600 && r.height < 600});
         if(!hit) return null;
         var r=hit.getBoundingClientRect();return {x:Math.max(0,r.x),y:Math.max(0,r.y),width:r.width,height:r.height,scale:1};
@@ -549,8 +563,13 @@ if (cmd === 'shot') {
   //    于是 cdpTargets 再抛一次未捕获异常（stderr 一屏堆栈，退出码也变了）。
   if (!(await loginBrowserUp())) { console.log(NOT_UP_MSG); process.exitCode = 2 }
   else {
-    const f = await shoot('login-qr')
-    console.log(JSON.stringify({ ok: true, qr: f }, null, 2))
+    try {
+      const f = await shoot('login-qr')
+      console.log(JSON.stringify({ ok: true, qr: f }, null, 2))
+    } catch (e) {
+      console.log(JSON.stringify({ ok: false, error: String(e?.message || e), hint: '浏览器开着，但连不上登录窗口页面 —— 在设置页点「重新打开登录窗口」再试' }, null, 2))
+      process.exitCode = 2
+    }
   }
 }
 
@@ -561,9 +580,14 @@ if (cmd === 'check') {
     process.exitCode = 2
   }
   else {
-    const r = await doCheck()
-    console.log(JSON.stringify({ ...r, up: true, port: PORT }, null, 2))
-    process.exitCode = r.ok ? 0 : 2
+    try {
+      const r = await doCheck()
+      console.log(JSON.stringify({ ...r, up: true, port: PORT }, null, 2))
+      process.exitCode = r.ok ? 0 : 2
+    } catch (e) {
+      console.log(JSON.stringify({ ok: false, up: true, port: PORT, error: String(e?.message || e), hint: '浏览器开着，但连不上登录窗口页面 —— 在设置页点「重新打开登录窗口」再试' }, null, 2))
+      process.exitCode = 2
+    }
   }
 }
 

@@ -2154,6 +2154,16 @@ try {
   const noFallThrough = /if \(!\(await loginBrowserUp\(\)\)\)[\s\S]{0,260}else\s*\{/.test(qr)
   if (noFallThrough) ok('浏览器没开时 check 会停在那一步（不再往下抛未捕获异常）')
   else bad('check/shot 在浏览器没开时还会继续往下跑 —— 会甩一屏堆栈')
+  // ⚠️ 2026-12-18 真机踩到：新版抖音登录弹层的二维码是 <img class="随机hash"
+  //    src="data:image/png;base64,...">（178x178），没有 qrcode/qr-code 类名也没有 alt，
+  //    旧选择器永远抓不到 ⇒ start 永远 no_qr_element、面板显示不了二维码。必须有 data:image 兜底。
+  if (/img\[src\^="data:image\/"\]/.test(qr) && /inLoginArea/.test(qr)) ok('二维码定位兼容新版抖音（data:image 兜底）')
+  else bad('二维码定位只认旧 qrcode 类名 —— 新版登录弹层抓不到二维码')
+  // ⚠️ 同一天：浏览器活着但页面连不上（page target 没了 / CDP 断）时，check/shot 也要回
+  //    结构化 JSON，不许抛未捕获异常（面板又收到一屏堆栈）。
+  const safeCheck = /try \{\s*const r = await doCheck\(\)/.test(qr) && /try \{\s*const f = await shoot\('login-qr'\)/.test(qr)
+  if (safeCheck) ok('浏览器开着但页面连不上时 check/shot 也回结构化 JSON（不再抛栈）')
+  else bad('check/shot 在页面连不上时会抛未捕获异常 —— 面板又收到一屏堆栈')
 } catch (e) { bad(`装机流程检查失败：${e.message}`) }
 
 /* ── 6. 外部工具（可选） ── */
