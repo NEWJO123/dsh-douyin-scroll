@@ -28,13 +28,17 @@
 - **补漏（二轮）**：四个 select 草稿（保存失败不弹回）；写接口 Origin 校验（跨站 POST 403）；
   forward-pick 原子写（临时文件 + os.replace）；`cfgDiskAuthority` 用完复位；
   `reportCfgMutation` 去误报（键序无关 + 本轮自有写入不背锅）。
+- **真机补修**：`comment-publish-ui` 等评论列表 `comment-item` 出来再动 + 点发布前确认正文真
+  在编辑器里（真机抓到「点击后没有捕获发布请求」的偶发空点）；修后 `comment-api` 顶层评论
+  真发成功、拿到 cid（placement 回读未核实：热评 3 页没看到，按热度排够不着），随后 `comment-delete` 已清理。
 - **验证**：`node selfcheck.mjs` 508 通过 / 0 失败（干净克隆 505/0，差 3 条是干净克隆没有
-  本机 persona.md）；`panel-render-check` 47 场景；新增 10 套回归单测；`release-audit` /
+  本机 persona.md）；`panel-render-check` 48 场景；新增 10 套回归单测；`release-audit` /
   `release-smoke` / `release-upgrade` 全过。
 - **真机**（Windows，真登录账号）：card-share `--dry` 按 sec_uid 命中主私信对象
   （launched→reused）；comment-mention-ui `--dry` 点选到目标 uid；im-send `--read`
   15 条含 me/800/item；forward-pick 真采 4 源 ok、19 条候选；经主人同意真发一张卡
   （7721252120120545786）→ `sent:true`，回读 before 0→after 1，独立 `--read` 最新 me/800 对得上。
+  comment-api 顶层评论真发成功（拿到 cid；placement 回读未核实，随后已删）。
 
 ## 0.7.12 — 2026-12-18（扫码登录收尾 · Issue #11）
 

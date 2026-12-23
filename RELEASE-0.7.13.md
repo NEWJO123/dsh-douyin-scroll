@@ -27,13 +27,15 @@
 - 体检成功判据 = `items` 非空且无 error；回复任务 4xx 直接失败可重试，两次查无任务解除永久锁
 - C-6：config 损坏先备份 `.corrupt-*` 拒绝覆盖；readBody 超 1MB/坏 JSON 回 400；persona 只认显式 `text:""`
 - C-7：Chrome CDP 端口必须确认是本插件 profile 的浏览器才复用（防用错账号）
+- 真机补修：`comment-publish-ui` 等评论列表 `comment-item` 出来再动 + 点发布前确认正文在编辑器里
+  （修「点击后没有捕获发布请求」的偶发空点）→ `comment-api` 顶层评论真发成功（拿到 cid）
 
 ## ✅ 验证
 
 - **补漏（二轮）**：四个 select 草稿、写接口 Origin 校验、forward-pick 原子写、
   `cfgDiskAuthority` 复位、`reportCfgMutation` 去误报
 - `node selfcheck.mjs`：**508 通过 / 0 失败**（干净克隆 505/0）
-- `tools/panel-render-check.mjs`：47 个场景通过
+- `tools/panel-render-check.mjs`：48 个场景通过
 - 新增 10 套回归单测（peers / process / send-result / comment-placement / card-target /
   comment-send / run-record / state / forward-pick / run-status）
 - `release-audit.cjs`、`release-smoke.cjs`、`release-upgrade.cjs` 全过；`npm pack --dry-run` 无 pyc、无 persona.md
@@ -44,7 +46,8 @@
   - `forward-pick --limit 2`：4 源 ok、19 条候选、落盘带 sources/candidates/ok
   - 经主人同意真发一张卡（7721252120120545786）→ `sent:true`，readback before 0→after 1，
     独立 `--read` 最新一条 `from:"me", awe:800, item:"7721252120120545786"` 对得上
-- **没在真机验证的**：真实评论发布、其它账号扫码登录（未做，如实说明）
+  - `comment-api` 顶层评论真发成功（拿到 cid；placement 回读未核实—热评 3 页没看到，随后已删）
+- **没在真机验证的**：其它账号扫码登录（未做，如实说明）
 
 ## 怎么升级
 
