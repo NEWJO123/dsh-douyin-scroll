@@ -28,7 +28,9 @@ window.__ModuleLoader__.load({
     const asJson = async (res) => {
       if (res.ok) return res.json()
       const why = res.status === 401 ? '（未登录 / 没权限）' : res.status === 403 ? '（被宿主拦了）' : ''
-      throw new Error('HTTP ' + res.status + why)
+      const err = new Error('HTTP ' + res.status + why)
+      err.status = res.status
+      throw err
     }
     const jget = async (p, options = {}) => {
       const r = await asJson(await fetch(API + p, { credentials: 'same-origin', ...options }))
@@ -58,6 +60,18 @@ window.__ModuleLoader__.load({
         const parsed = new URL(url)
         return /(^|\.)douyin\.com$/.test(parsed.hostname) ? url : ''
       } catch { return '' }
+    }
+    // ⭐ 1-5：面板侧收件人身份口径（与 lib/peers.mjs 同规则：有 id 比 id，无 id 只比无 id 同名）
+    const peerClean = (p) => ({ nick: String(p?.nick || '').trim(), sec_uid: String(p?.sec_uid || '').trim() })
+    const peerExact = (a, b) => {
+      const x = peerClean(a), y = peerClean(b)
+      if (x.sec_uid || y.sec_uid) return Boolean(x.sec_uid) && x.sec_uid === y.sec_uid
+      return Boolean(x.nick) && x.nick === y.nick
+    }
+    const peerSelected = (peer, person) => {
+      const x = peerClean(peer), y = peerClean(person)
+      if (y.sec_uid) return x.sec_uid === y.sec_uid
+      return !x.sec_uid && x.nick === y.nick
     }
     const redactLog = (value) => String(value || '')
       .replace(/((?:cookie|authorization|token|webhook|password|secret|sessionid|sid_guard|sid_tt|uid_tt|ttwid|msToken|csrf)[\w-]*\s*[:=]\s*)([^\r\n]+)/gi, '$1[已脱敏]')
@@ -528,12 +542,18 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
       const alive = React.useRef(true)
       const pending = React.useRef(false)
       const checking = React.useRef(false)
+      const missing = React.useRef(0)
       const current = React.useRef(null)
       const observed = React.useRef('')
+      const readyRef = React.useRef(false)
+      const errorRef = React.useRef('')
       const sentCallback = React.useRef(onSent)
       sentCallback.current = onSent
+      readyRef.current = ready
+      errorRef.current = error
       const accept = (next) => {
         if (!alive.current) return
+        missing.current = 0
         current.current = next; setJob(next); setReady(true); setError('')
         if (['sent', 'sent-warning'].includes(next?.status) && next.id !== observed.current) {
           observed.current = next.id; sentCallback.current?.(next)
@@ -545,15 +565,29 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
         try {
           const r = await jget(path + '?' + query)
           if (!r?.ok) throw new Error(r?.error || '暂时无法读取回复状态')
-          // Missing evidence after a disconnected POST is not proof that nothing happened.
-          if (!r.job && current.current?.status === 'unconfirmed') return
+          if (r.job) { accept(r.job); return }
+          // ⭐ 3-5：POST 断线后的 unconfirmed ⇒ 连续 2 次查不到 job（≥5s）就说明服务端没建任务，
+          //    转成可重试的 failed，不再永久卡「正在查询处理结果」。期间 GET 失败不计数、不误清。
+          if (!r.job && current.current?.status === 'unconfirmed') {
+            missing.current += 1
+            if (missing.current >= 2) {
+              const note = { status: 'failed', done: true, sent: false, retryable: true,
+                error: '上次发送结果未确认，但服务端没有任务记录；如果抖音里没发出去，可以重试' }
+              current.current = note; setJob(note); setReady(true); setError('')
+            }
+            return
+          }
           accept(r.job || null)
         } catch (e) { if (alive.current) setError('回复状态暂不可用：' + String(e?.message || e)) }
         finally { checking.current = false }
       }
       React.useEffect(() => {
         alive.current = true; check()
-        const timer = setInterval(() => { if (current.current && !current.current.done) check() }, 2500)
+        const timer = setInterval(() => {
+          if (current.current && current.current.done) return
+          // 首次 GET 失败（ready=false / error）也要继续重试，否则面板永远停在"读不到"
+          if (!readyRef.current || errorRef.current || current.current || missing.current) check()
+        }, 2500)
         return () => { alive.current = false; clearInterval(timer) }
       }, [path, query, enabled])
       const start = async (payload) => {
@@ -566,8 +600,16 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
           else throw new Error('未收到回复任务状态')
         } catch (e) {
           if (alive.current) {
-            const unknown = { status: 'unconfirmed', done: false, error: '连接中断，暂未确认处理结果。正在查询状态，请勿重复发送。' }
-            current.current = unknown; setJob(unknown); setError(String(e?.message || e)); check()
+            const code = Number(e?.status)
+            if (code >= 400 && code < 500 && ![408, 429].includes(code)) {
+              // 4xx = 服务端明确拒绝（不会建 job）⇒ 直接失败可重试，绝不永久"查询中"
+              accept({ status: 'failed', done: true, sent: false, retryable: true,
+                error: '服务端拒绝了这次回复：' + String(e?.message || e) + '（可以重试）' })
+            } else {
+              missing.current = 0
+              const unknown = { status: 'unconfirmed', done: false, error: '连接中断，暂未确认处理结果。正在查询状态，请勿重复发送。' }
+              current.current = unknown; setJob(unknown); setError(String(e?.message || e)); check()
+            }
           }
         } finally { pending.current = false; if (alive.current) setStarting(false) }
       }
@@ -1238,7 +1280,14 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
           if (Object.keys(p).some((key) => ['windows', 'autoEnabled', 'scheduleDays', 'noon', 'night', 'perDay'].includes(key))) {
             try { const status = await jget('/status'); if (status?.ok) setSt(status) } catch { /* Settings were saved; keep the last known status. */ }
           }
-          say(label || '已保存', 'good', area)
+          // ⭐ 3-3：空值保护拦下的字段（rescued）必须明说「没清空」，不能还报成功
+          const rescued = Array.isArray(r.rescued) ? r.rescued : []
+          if (rescued.length) {
+            say(`已保存，但 ${rescued.join('、')} 被空值保护拦下，没有清空（请用对应清空按钮重试）`, 'warn', area)
+            return false
+          }
+          const hostWarn = r.host && r.host.ok === false ? `（已保存到本地；DSH 表单未同步：${r.host.error || '未知原因'}）` : ''
+          say((label || '已保存') + hostWarn, hostWarn ? 'warn' : 'good', area)
           return true
         } catch (e) { say('保存失败：' + String((e && e.message) || e), 'warn', area); return false }
         finally { patchPending.current = false; setBusy('') }
@@ -1248,7 +1297,8 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
         setBusy('doctor')
         try {
           const r = await jpost('/doctor', {})
-          if (!Array.isArray(r?.items)) throw new Error(r?.error || '没有取得完整的检查结果，请重试')
+          // ⭐ 3-4：成功判据 = items 非空数组且无 error（不是"能解析 JSON 就算通过"）
+          if (!Array.isArray(r?.items) || !r.items.length || r?.error) throw new Error(r?.error || '没有取得完整的检查结果，请重试')
           setDoctor(r)
           const environment = r.environment?.items || r.items.filter((item) => !/Cookie|登录|人设|无头浏览器/.test(item.item || ''))
           const bad = environment.filter((item) => item.state !== 'ok' && item.fix)
@@ -1301,7 +1351,11 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
               if (!status.installing) {
                 if (status.install?.phase === 'failed') saySetup('环境安装未完成：' + (status.install.error || '请查看下方处理建议'), 'warn')
                 const checked = await jpost('/doctor', {})
-                if (Array.isArray(checked?.items)) setDoctor(checked)
+                if (!Array.isArray(checked?.items) || !checked.items.length || checked?.error) {
+                  saySetup('环境检查没跑成，请点「检查环境」重试：' + (checked?.error || '没有返回结果'), 'warn')
+                  return
+                }
+                setDoctor(checked)
                 if (status.install?.phase !== 'failed') saySetup(checked.environment?.ready === false || !status.venvReady
                   ? '仍有环境项目待处理，处理方法在下方。' : '运行环境已就绪，可以扫码登录。', checked.environment?.ready === false || !status.venvReady ? 'warn' : 'good')
               }
@@ -1447,10 +1501,16 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
       /** 0.5.5 私信对象列表：点选 = 追加进 dmPeers（去重），不再覆盖单值 */
       const pickPerson = async (p) => {
         const cur = Array.isArray(cfg.dmPeers) ? cfg.dmPeers : []
-        const same = cur.some((x) => (p.sec_uid && x.sec_uid === p.sec_uid) || (!p.sec_uid && x.nick === p.nick))
+        const same = cur.some((x) => peerExact(x, p))
         if (same) { saySending(`「${p.nick}」已经在列表里了`, 'warn'); return }
+        // ⭐ 1-5：历史"只填过昵称"的同名条目 ⇒ 原地升级补上 sec_uid（不新增一行）
+        const upgradeAt = p.sec_uid ? cur.findIndex((x) => !peerClean(x).sec_uid && peerClean(x).nick === peerClean(p).nick) : -1
+        if (upgradeAt >= 0) {
+          const next = cur.map((x, i) => i === upgradeAt ? { ...x, nick: p.nick || x.nick, sec_uid: p.sec_uid } : x)
+          return await patch({ dmPeers: next }, `已把「${p.nick}」的稳定 id 补上（不新增）`)
+        }
         const next = [...cur, { nick: p.nick, sec_uid: p.sec_uid || '' }]
-        await patch({ dmPeers: next }, `已把「${p.nick}」加进私信对象（共 ${next.length} 人）`)
+        return await patch({ dmPeers: next }, `已把「${p.nick}」加进私信对象（共 ${next.length} 人）`)
       }
 
       /* 0.5.7 「听他的话」开关已删（主人定稿：聊天模式开着 = 谁私信都接，列表只管发给谁） */
@@ -1471,11 +1531,12 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
         else { cur.push({ nick: p.nick }); msg = `@ 名单加了「${p.nick}」（共 ${cur.length} 人）` }
         await patchAtPeers(cur, msg)
       }
-      const removeAt = async (idx) => {
+      // ⭐ 按身份（昵称）删，不再按下标 —— 列表变化时旧下标会删错人
+      const removeAt = async (person) => {
         const cur = Array.isArray(cfg.atPeers) ? [...cfg.atPeers] : []
-        if (!cur[idx]) return
-        const gone = cur.splice(idx, 1)[0]
-        await patchAtPeers(cur, `已把「${gone.nick}」移出 @ 名单`)
+        const next = cur.filter((x) => String(x?.nick || '') !== String(person?.nick || ''))
+        if (next.length === cur.length) return
+        await patchAtPeers(next, `已把「${person.nick}」移出 @ 名单`)
       }
       const clearAt = async () => {
         // 🔴 数组守卫同款：真清空必须带 __clearKeys 显式口子，否则空数组会被保回磁盘旧值（清不掉）
@@ -1729,8 +1790,8 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
       const runTitle = waiting
         ? (runRequest.uncertain ? '正在确认是否已启动…' : '正在准备这一轮…')
         : progressError || ({ idle: '还没有运行记录', preparing: '正在准备这一轮…', running: '正在运行',
-          completed: '本轮已完成', ended: '本轮已结束', failed: '本轮未完成', unknown: '暂未确认本轮是否结束' }[round?.phase] || '正在读取状态…')
-      const runTone = progressError || runRequest?.uncertain && waiting || round?.phase === 'failed' || round?.phase === 'unknown'
+          completed: '本轮已完成', ended: '本轮已结束', failed: '本轮未完成', empty: '本轮没有候选', unknown: '暂未确认本轮是否结束' }[round?.phase] || '正在读取状态…')
+      const runTone = progressError || runRequest?.uncertain && waiting || round?.phase === 'failed' || round?.phase === 'unknown' || round?.phase === 'empty'
         ? 'warn' : (waiting || active ? 'active' : (['completed', 'ended'].includes(round?.phase) ? 'good' : ''))
       const runStart = waiting ? runRequest.at : round?.startedAt
       const runEnd = waiting || active ? runClock : round?.endedAt
@@ -1788,6 +1849,10 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
                 h('div', { 'data-dy-sub': '' }, environmentReady && st.loggedIn ? '准备完成，可以在下方跑一轮。' : '准备好运行环境，再登录你的抖音账号。')),
               h('button', { 'data-dy-mini': '', 'data-dy-setup-button': '', disabled: Boolean(busy) || installingEnvironment,
                 onClick: () => onDoctor('setup') }, busy === 'doctor' ? '检查中…' : doctor ? '重新检查' : '检查环境')),
+            st.configCorrupt ? h('div', { 'data-dy-config-corrupt': '', 'data-dy-msg': '', 'data-warn': '', role: 'alert' },
+              '配置文件 config.json 无法解析：' + (st.configCorrupt.error || '格式错误')
+              + (st.configCorrupt.backup ? '；已备份到 ' + st.configCorrupt.backup : '')
+              + '。修好或删掉这个文件前，插件不会用默认值覆盖它。') : null,
             h('div', { 'aria-label': '首次使用步骤' },
             h('div', { 'data-dy-setup-row': 'environment' },
               h('span', { 'data-dy-step': '', 'data-done': environmentReady ? '' : undefined }, environmentReady ? '✓' : '1'),
@@ -1861,7 +1926,9 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
             runStart ? h('div', { 'data-dy-sub': '' }, `${round?.source === 'auto' ? '自动' : '手动'}运行 · ${shortTime(runStart)} 开始`
               + (runEnd ? ` · ${waiting || active ? '已用' : '用时'} ${runTime}` : '')) : null,
             active && round?.activityAt ? h('div', { 'data-dy-sub': '' }, `最近活动 ${shortTime(round.activityAt)}`) : null,
-            round?.result ? h('div', { 'data-dy-sub': '' }, round.result.validated === false
+            round?.result ? h('div', { 'data-dy-sub': '' }, round.phase === 'empty' || round.result.empty
+              ? '本轮没有候选：没有启动模型，也没有生成推荐。'
+              : round.result.validated === false
               ? '本轮推荐结果尚未确认，保留最近一次结果。'
               : `${Number.isFinite(round.candidates) ? `检查 ${round.candidates} 条候选 · ` : ''}新增 ${round.result.recommendations ?? 0} 条推荐 · ${round.result.reportUpdated ? '日报已更新' : '本轮未更新日报'}`) : null,
             round?.result ? h('div', { 'data-dy-sub': '' }, sendSummary) : null,
@@ -1967,9 +2034,9 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
                 h('p', { 'data-dy-send-note': '' }, !cfg.autoSend ? '自动发送已关闭，@ 提醒暂不生效。' : !cfg.commentAtMe ? '已关闭，保留已选名单。' : atPeers.length ? '挑到最值得的内容时，在评论区提醒已选对象。' : '已开启，选择对象后才会 @。')),
               h(Switch, { label: '评论区 @ 提醒', on: Boolean(cfg.commentAtMe), disabled: !cfg.autoSend || Boolean(busy),
                 onChange: (value) => patch({ commentAtMe: value }, value ? '评论区 @ 提醒已开启' : '评论区 @ 提醒已关闭') })),
-            h('div', { 'data-dy-send-peers': '', 'aria-label': '已选评论区 @ 对象' }, atPeers.map((person, index) =>
+            h('div', { 'data-dy-send-peers': '', 'aria-label': '已选评论区 @ 对象' }, atPeers.map((person) =>
               h('div', { key: person.nick, 'data-dy-send-peer': '' }, h('strong', { 'data-dy-grow': '' }, person.nick),
-                h('button', { 'data-dy-mini': '', 'aria-label': '移除 @ 对象 ' + person.nick, disabled: Boolean(busy), onClick: () => removeAt(index) }, '移除')))),
+                h('button', { 'data-dy-mini': '', 'aria-label': '移除 @ 对象 ' + person.nick, disabled: Boolean(busy), onClick: () => removeAt(person) }, '移除')))),
             h('div', { 'data-dy-row': '' },
               h('button', { 'data-dy-btn': '', 'aria-haspopup': 'dialog', disabled: Boolean(busy) || !st.loggedIn, onClick: () => openRecipients('at') }, atPeers.length ? '管理 @ 对象' : '选择 @ 对象'),
               atPeers.length > 1 ? h('button', { 'data-dy-mini': '', disabled: Boolean(busy), onClick: clearAt }, '清空 @ 名单') : null,
@@ -2021,10 +2088,10 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
           h('p', { 'data-dy-send-note': '', style: { marginTop: '16px' } }, '在「消息与记忆」中点击「DSH 回复」，不受自动发送开关影响。')),
 
         recipientPicker ? h(RecipientDialog, { mode: recipientPicker, people, loading: busy === 'people', hint: peopleHint, error: peopleError, busy: Boolean(busy),
-          selected: (person) => recipientPicker === 'at' ? atPeers.some((peer) => peer.nick === person.nick) : dmPeers.some((peer) => person.sec_uid ? peer.sec_uid === person.sec_uid : peer.nick === person.nick && !peer.sec_uid),
+          selected: (person) => recipientPicker === 'at' ? atPeers.some((peer) => peer.nick === person.nick) : dmPeers.some((peer) => peerSelected(peer, person)),
           onToggle: (person) => {
             if (recipientPicker === 'at') return toggleAt(person)
-            const index = dmPeers.findIndex((peer) => person.sec_uid ? peer.sec_uid === person.sec_uid : peer.nick === person.nick && !peer.sec_uid)
+            const index = dmPeers.findIndex((peer) => peerSelected(peer, person))
             return index >= 0 ? removePeer(person) : pickPerson(person)
           }, onReload: loadPeople, onClose: () => setRecipientPicker(''),
           feedback: busy === 'patch' ? '正在保存…' : msgArea === 'sending' ? msg : '' },
@@ -2039,9 +2106,7 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
               h('div', { 'data-dy-row': '' }, h('button', { 'data-dy-btn': '', disabled: Boolean(busy) || !(manualDm.nick.trim() || manualDm.id.trim()),
                 onClick: async () => {
                   const person = { nick: manualDm.nick.trim(), sec_uid: manualDm.id.trim() }
-                  const current = Array.isArray(cfg.dmPeers) ? cfg.dmPeers : []
-                  if (current.some((peer) => person.sec_uid ? peer.sec_uid === person.sec_uid : peer.nick === person.nick)) { saySending('这个接收人已在列表中', 'warn'); return }
-                  if (await patch({ dmPeers: [...current, person] }, '接收人已添加')) setManualDm({ nick: '', id: '' })
+                  if (await pickPerson(person)) setManualDm({ nick: '', id: '' })
                 } }, '添加接收人'))) : null) : null) : null,
 
         h('style', null, MESSAGES_CSS),
@@ -2230,11 +2295,11 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
                   }),
                   h('button', {
                     'data-dy-mini': '', disabled: Boolean(busy) || dshBinDraft === null,
-                    onClick: async () => { if (await patch({ dshBin: String(dshBinDraft || '').trim() }, '已保存 dsh 入口路径')) setDshBinDraft(null) },
+                  onClick: async () => { if (await patch(String(dshBinDraft || '').trim() ? { dshBin: String(dshBinDraft || '').trim() } : { dshBin: '', __clearKeys: ['dshBin'] }, '已保存 dsh 入口路径')) setDshBinDraft(null) },
                   }, '保存'),
                   h('button', {
                     'data-dy-mini': '', disabled: Boolean(busy),
-                    onClick: async () => { if (await patch({ dshBin: '' }, '已清空 ⇒ 回到自动探测')) setDshBinDraft(null) },
+                    onClick: async () => { if (await patch({ dshBin: '', __clearKeys: ['dshBin'] }, '已清空 ⇒ 回到自动探测')) setDshBinDraft(null) },
                   }, '自动找')),
                 h('div', { 'data-dy-sub': '' },
                   '填这两个之一：<安装目录>\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\'

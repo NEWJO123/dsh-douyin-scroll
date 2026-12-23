@@ -81,3 +81,21 @@ test('reading progress preserves runtime files and uses the round day', () => {
     rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('2-5 跨零点：有本轮记录时 report 指 record.day 的日报，roundDay 跟着走', () => {
+  const home = mkdtempSync(join(tmpdir(), 'douyin-run-status2-'))
+  try {
+    mkdirSync(join(home, 'out'))
+    mkdirSync(join(home, 'runs'))
+    const rec = { id: 'round-cross', phase: 'completed', startedAt: Date.parse(at), endedAt: Date.parse(at) + 60_000,
+      day: '2026-10-31', source: 'manual', budget: 3, candidates: [], warnings: [], result: { recommendations: 1, reportUpdated: true, sends: {} } }
+    writeFileSync(join(home, 'runs', 'round-cross.json'), JSON.stringify(rec))
+    writeFileSync(join(home, 'out', '2026-10-31.md'), '# 昨天那份')
+    writeFileSync(join(home, 'state.json'), JSON.stringify({ ...state, roundId: 'round-cross', roundActive: false }))
+    const r = readRunProgress(home, '2026-11-01')
+    assert.equal(r.roundDay, '2026-10-31')
+    assert.equal(r.report.exists, true)
+    assert.equal(r.report.exists && r.report.updatedAt !== undefined, true)
+    assert.equal(r.round.day, '2026-10-31')
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})

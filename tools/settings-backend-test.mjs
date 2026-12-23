@@ -61,7 +61,10 @@ test('zero recommendations and report off still complete only with valid structu
   assert.equal(result.result.recommendations, 0)
   const timedOut = prepared(home, 'manual', [])
   submitRoundResult(home, timedOut.id, { picks: [] })
-  assert.equal(finishRound(home, timedOut.id, { code: 0, timedOut: true }).phase, 'failed')
+  // ⭐ C-4：已经拿到合法 receipt ⇒ 超时/非 0 退出只进 warnings，不能把完成的一轮通知成失败
+  const timedOutDone = finishRound(home, timedOut.id, { code: 1, timedOut: true })
+  assert.equal(timedOutDone.phase, 'completed')
+  assert.ok(timedOutDone.warnings.some((w) => /超时/.test(w)))
   const fail = prepared(home, 'manual', [])
   assert.equal(finishRound(home, fail.id, { code: null, error: 'ENOENT' }).phase, 'failed')
 }))
@@ -82,11 +85,17 @@ test('actual send receipts remain independent of model report and process exit',
   assert.equal(progress.round.result.sends.comment.unknown, 1)
   assert.equal(roundEvents(home, round.id).filter((e) => e.stage === 'send').length, 5)
 }))
-test('process ownership does not unlock merely because a round is old or reloaded', () => {
-  assert.equal(roundIsBusy({ roundActive: true, ownerPid: process.pid, dutyRunningAt: 1 }), true)
-  assert.equal(roundIsBusy({ roundActive: true }), true)
-  assert.equal(roundIsBusy({ roundActive: true, ownerPid: -99, childPid: -99 }), false)
-  assert.equal(roundIsBusy({ roundActive: false, ownerPid: process.pid }), false)
+test('stale rounds unlock by age even when owner pid is alive; fresh ownership still blocks', () => {
+  const now = Date.now()
+  // 2-3：超龄（>20 分钟）无条件解除 —— 防 PID 复用 / 宿主自己 ownerPid 永远活着把闸焊死
+  assert.equal(roundIsBusy({ roundActive: true, ownerPid: process.pid, dutyRunningAt: 1 }, { now }), false)
+  // 未超龄且 owner 活着 ⇒ 忙
+  assert.equal(roundIsBusy({ roundActive: true, ownerPid: process.pid, dutyRunningAt: now - 60_000 }, { now }), true)
+  // 缺时间戳 ⇒ 无法证明是新的 ⇒ 陈旧可解除
+  assert.equal(roundIsBusy({ roundActive: true }, { now }), false)
+  // 未超龄但两个 pid 都已死 ⇒ 立刻解除
+  assert.equal(roundIsBusy({ roundActive: true, ownerPid: -99, childPid: -99, dutyRunningAt: now - 60_000 }, { now }), false)
+  assert.equal(roundIsBusy({ roundActive: false, ownerPid: process.pid }, { now }), false)
 })
 test('weekday schedules preserve windows and crossing midnight uses start date once', () => {
   const cfg = { perDay: 5, noon: true, night: false, scheduleDays: [1, 3, 5], windows: [{ start: '23:00', end: '02:00', label: 'custom' }] }

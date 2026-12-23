@@ -34,6 +34,7 @@ import { readFileSync } from 'node:fs'
 import { openPage, sleep } from '../lib/chrome.mjs'
 import { parseWork, prepareWorkPage, pageRequestSource, publishReceipt } from '../lib/douyin-work.mjs'
 import { publishComment } from '../lib/comment-publish-ui.mjs'
+import { classifyCommentPlacement } from '../lib/comment-placement.mjs'
 
 const argv = process.argv.slice(2)
 const argOf = (k, d) => { const i = argv.indexOf(k); return i >= 0 ? (argv[i + 1] ?? d) : d }
@@ -232,50 +233,12 @@ try {
   const ok = receipt.ok
 
   /**
-   * ⭐⭐ 落位判据（2026-10-23 定稿）：
-   *   ① 优先用**重读楼**拿到的 verified_*（唯一可靠 —— publish 的响应有时不带 level）
-   *   ② 重读没读到、但顶层列表里出现了 ⇒ 它变成独立顶层评论了（楼根填错）
-   *   ③ 两边都读不到 ⇒ unknown（评论列表按热度排，0 赞的可能够不着）**不许当成失败**
+   * ⭐⭐ 落位/可见性判据（C-1 修）：以前顶层评论分支写在 `if (usedRoot && cid)` 里，
+   *    永远进不去 ⇒ 顶层普通评论也回读可见性从未生效。现在统一由纯函数判定（可单测）：
+   *      ① 有 root：优先用重读楼拿到的 verified_*；顶层列表出现 ⇒ 错位；都读不到 ⇒ 未核实
+   *      ② 无 root（顶层评论）：按 o.visible 判可见 / 看不到 / 没结论
    */
-  let placement = null
-  if (usedRoot && cid) {
-    if (res.verified) {
-      const lv = Number(res.verified_level)
-      placement = {
-        verified: true, level: lv,
-        reply_id: res.verified_reply_id || undefined,
-        reply_to_reply_id: res.verified_reply_to || undefined,
-        ok: lv === 2,
-        warn: lv === 2 ? undefined
-          : `⚠️ 已核实：它是 **level=${lv}** 的独立顶层评论，不是楼中楼回复 —— 楼根填错了`,
-      }
-    } else if (res.found_at_top) {
-      placement = {
-        verified: true, level: 1, ok: false, found_at_top: true,
-        warn: '⚠️ 已核实：这条跑到了**顶层评论列表**里 —— 楼根填错，它没进楼。'
-          + '虽然发出去了，但位置在评论区第一层，不是回在对方楼下。',
-      }
-    } else if (!usedRoot && cid) {
-      // ⭐ 2026-11-12：顶层普通评论的可见性回读结果（页面 JS 已带 o.visible）
-      if (res.visible === true) {
-        placement = { verified: true, level: 1, ok: true, note: '已回读评论列表确认可见' }
-      } else if (res.visible === false) {
-        placement = { verified: false, ok: null,
-          warn: '发布接口 200 且有 cid，但重读 3 次评论列表都没读到 —— 两种可能：'
-            + '评论列表按热度排（0 赞的够不着），或内容被平台审核/过滤。'
-            + '不等于发送失败，也不能确认对方可见 —— 请人工核对或稍后回读。',
-        }
-      } else {
-        placement = { verified: false, ok: null, note: '回读没得出结论（列表读取失败）—— 不等于失败' }
-      }
-    } else {
-      placement = {
-        verified: false, ok: null,
-        note: '重读那栋楼没读到它（评论列表按热度排，0 赞的够不着）—— '
-          + '**不等于没进楼**，也不等于进错了。想确认就过几分钟用 comment-read-dom.mjs 再读一次。',
-      }
-    }
-  }
+  const placement = classifyCommentPlacement({ usedRoot, cid, res })
 
   out({
     ok,

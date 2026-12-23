@@ -21,7 +21,9 @@ from _home import bootstrap, home_str, read_cookie_text  # noqa: E402
 import time
 from datetime import datetime, timezone, timedelta
 
-from curl_cffi import requests as creq
+# ⭐ 1-4/2-1：依赖延迟导入（装到一半/没装时给结构化错误，而不是裸 traceback；
+#    同时让离线测试可以注入假 requests，不需要真装 curl_cffi）
+creq = None
 
 # ⭐ 一键开工：utf-8 输出（cookie=False —— Cookie 的闸在 main() 里 load_cookie()，
 #    要走 argparse 之后的结构化出口，见 _home.bootstrap）
@@ -85,18 +87,19 @@ def fmts(n):
 
 
 def get(s, path, quiet=True):
+    """返回 (json, error)。区分「HTTP 非 200 / 网络异常」和「正常但没数据」。"""
     try:
         r = s.get(BASE + path, timeout=25)
         time.sleep(1.2)
         if r.status_code != 200:
             if not quiet:
                 print("  ! %s -> HTTP %s" % (path.split("?")[0], r.status_code), file=sys.stderr)
-            return None
-        return r.json()
+            return None, "HTTP %s" % r.status_code
+        return r.json(), ""
     except Exception as e:
         if not quiet:
             print("  ! %s -> %s" % (path.split("?")[0], e), file=sys.stderr)
-        return None
+        return None, str(e)
 
 
 def load_collector():
@@ -149,6 +152,7 @@ def tags_of(a):
 
 
 def main():
+    global creq
     ap = argparse.ArgumentParser()
     ap.add_argument("--dump", action="store_true")
     ap.add_argument("--limit", type=int, default=10, help="最多取前几条（默认 10）")
@@ -171,8 +175,23 @@ def main():
             "stage": "cookie",
         }, ensure_ascii=False))
         sys.exit(2)
+    if creq is None:
+        try:
+            from curl_cffi import requests as _creq
+            creq = _creq
+        except Exception as e:
+            print(json.dumps({
+                "ok": False,
+                "stage": "deps",
+                "error": "缺少 curl_cffi —— 运行环境没装好或装到一半断了",
+                "hint": "打开设置页「刷抖音」点「装主依赖」补齐依赖后再跑",
+                "detail": str(e)[:200],
+            }, ensure_ascii=False))
+            sys.exit(4)
     bag = {}
     meta = []
+    ok_sources = 0
+    fail_sources = 0
 
     with creq.Session(impersonate="chrome") as s:
         s.headers.update({
@@ -184,20 +203,40 @@ def main():
 
         # 1) 推荐流 3 页
         for i in range(1, 4):
-            j = get(s, "/aweme/v1/web/tab/feed/?%s&count=20&refresh_index=%d" % (COMMON, i))
-            if j:
+            j, err = get(s, "/aweme/v1/web/tab/feed/?%s&count=20&refresh_index=%d" % (COMMON, i))
+            if j is not None:
+                ok_sources += 1
                 before = len(bag)
                 walk_awemes(j, bag)
-                meta.append({"src": "feed#%d" % i, "new": len(bag) - before, "status": j.get("status_code")})
+                meta.append({"src": "feed#%d" % i, "ok": True, "new": len(bag) - before, "status": j.get("status_code")})
                 if args.dump and i == 1:
                     print("[feed#1 top-level keys] %s" % sorted(j.keys()), file=sys.stderr)
+            else:
+                fail_sources += 1
+                meta.append({"src": "feed#%d" % i, "ok": False, "error": err or "unknown"})
 
         # 2) 热榜
-        j = get(s, "/aweme/v1/web/hot/search/list/?%s&detail_list=1" % COMMON)
-        if j:
+        j, err = get(s, "/aweme/v1/web/hot/search/list/?%s&detail_list=1" % COMMON)
+        if j is not None:
+            ok_sources += 1
             before = len(bag)
             walk_awemes(j, bag)
-            meta.append({"src": "hot-search", "new": len(bag) - before, "status": j.get("status_code")})
+            meta.append({"src": "hot-search", "ok": True, "new": len(bag) - before, "status": j.get("status_code")})
+        else:
+            fail_sources += 1
+            meta.append({"src": "hot-search", "ok": False, "error": err or "unknown"})
+
+    # ⭐ 2-1：所有采集源都失败（没有任何一个 200）⇒ 明确失败退出，**不覆盖旧清单**。
+    #    以前这里吞错后照常 exit 0 + 写空 rows ⇒ 宿主当成「本轮已完成，新增 0 条」。
+    if ok_sources == 0:
+        print(json.dumps({
+            "ok": False,
+            "stage": "collect",
+            "error": "所有采集源都失败了（%d 个源全部出错）" % fail_sources,
+            "hint": "多半是网络不通 / 登录过期 / 被限流；检查网络和登录状态后再试。旧清单没有被覆盖。",
+            "sources": meta,
+        }, ensure_ascii=False))
+        sys.exit(3)
 
     now = time.time()
     rows = []
@@ -277,7 +316,8 @@ def main():
 
     os.makedirs(os.path.dirname(OUT_MD), exist_ok=True)
     with open(OUT_JSON, "w", encoding="utf-8") as f:
-        json.dump({"meta": meta, "rows": top, "dropped": dropped, "thresholds": limits}, f, ensure_ascii=False, indent=1)
+        json.dump({"ok": True, "meta": meta, "sources": meta, "candidates": len(rows),
+                   "rows": top, "dropped": dropped, "thresholds": limits}, f, ensure_ascii=False, indent=1)
     with open(OUT_MD, "w", encoding="utf-8") as f:
         f.write("# 转发清单 %s\n\n" % datetime.now(CST).strftime("%Y-%m-%d %H:%M"))
         for i, r in enumerate(top, 1):

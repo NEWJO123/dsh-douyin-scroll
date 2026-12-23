@@ -21,6 +21,7 @@
  */
 import { openPage, sleep } from '../lib/chrome.mjs'
 import { prepareWorkPage, openCommentsPanel } from '../lib/douyin-work.mjs'
+import { classifyMentionPublish } from '../lib/mention-result.mjs'
 
 const argv = process.argv.slice(2)
 const argOf = (k, d) => { const i = argv.indexOf(k); return i >= 0 ? (argv[i + 1] ?? '') : d }
@@ -390,13 +391,16 @@ try {
   const editorAfter = await c.ev(`(function(){ ${DOM_HELPERS}  var e=[].slice.call(document.querySelectorAll('.public-DraftEditor-content')).find(visible); return e ? String(e.innerText||'').slice(0,60) : '(gone)'; })()`)
 
   /**
-   * ⭐ 2026-11-12：发布后回读确认**可见性**（真发验证发现：publish 成功 + 编辑器清空
-   *    ≠ 评论可见 —— 内容可能被平台审核/过滤）。用页面 XHR 拉顶层评论列表，
-   *    按正文前 30 字匹配，3 次重试；读不到 ⇒ visible=false（如实带出，宿主标注）。
+   * ⭐ 1-3：**点了发布 ≠ 发成功**。
+   *   ① 编辑器没清空 ⇒ 明确没发出去（definitely_not_sent，可重试）
+   *   ② 编辑器清空 + 回读 visible:true ⇒ 才算成功（sent:true / ok:true）
+   *   ③ 编辑器清空但回读看不到/没结论 ⇒ outcome_unknown（**不算成功**，不重发，待核实）
+   *   回读：用页面 XHR 拉顶层评论列表，按正文前 30 字匹配，3 次重试。
    */
   let visible = null
+  const editorCleared = String(editorAfter ?? '').trim() === '' || editorAfter === '(gone)'
   const probe = String(TEXT || '').slice(0, 30)
-  if (probe) {
+  if (editorCleared && probe) {
     for (let attempt = 1; attempt <= 3 && visible === null; attempt++) {
       await sleep(attempt === 1 ? 1500 : 1800)
       const rj = await c.ev(`(function(){
@@ -415,7 +419,21 @@ try {
       if (attempt === 3 && visible === null) visible = false
     }
   }
-  out({ ok: true, published: true, visible, aweme_id: work.aweme_id, work_url: work.work_url, aweme_type: work.aweme_type, mention: NAME, ...(replyInfo || {}), popup_row: row, editor_html: editorHtml, editor_after: editorAfter, chrome: chromed })
+  const publish = classifyMentionPublish({ editorAfter, visible })
+  const base = { visible, aweme_id: work.aweme_id, work_url: work.work_url, aweme_type: work.aweme_type,
+    mention: NAME, ...(replyInfo || {}), popup_row: row, editor_html: editorHtml, editor_after: editorAfter,
+    chrome: chromed, ...publish }
+  if (publish.sent) {
+    out({ ...base, ok: true, published: true, sent: true, visible: true })
+  } else if (publish.outcome_unknown) {
+    out({ ...base, ok: false, published: true, sent: false, visible: publish.visible, outcome_unknown: true,
+      error: publish.visible === false
+        ? '发布后回读不到这条评论（可能被平台审核/过滤，或评论列表没刷到）—— 结果待核实，请勿重复发送'
+        : '发布后回读没得出结论 —— 结果待核实，请勿重复发送' })
+  } else {
+    out({ ...base, ok: false, published: false, sent: false, definitely_not_sent: true,
+      error: '点了发布但编辑器内容还在 —— 这次没有发出去，可以重试' })
+  }
 } catch (e) {
   if (!(e && e.__done)) out({ ok: false, error: String(e?.message ?? e) })
 } finally {

@@ -191,7 +191,7 @@ test('QR route provides image URL only for a real saved QR and keeps no-QR state
   const end = host.indexOf('    // 二维码图片本身', begin)
   const route = async (result, fileExists) => {
     const context = { req: { method: 'POST' }, res: {}, path: '/api/douyin-duty/login/qr', stateDir: '/fixture',
-      readBody: async () => ({}), runNodeTool: async () => ({ status: 0, stdout: JSON.stringify(result) }),
+      readBody: async () => ({}), badBody: () => false, runNodeTool: async () => ({ status: 0, stdout: JSON.stringify(result) }),
       pickJson: JSON.parse, sendJson: (res, status, value) => value, existsSync: () => fileExists, join, log() {}, safeLog: String }
     return vm.runInNewContext(`(async()=>{${host.slice(begin, end)}})()`, context)
   }

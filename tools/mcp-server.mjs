@@ -35,6 +35,8 @@ import { homedir } from 'node:os'
 import { createInterface } from 'node:readline'
 import { recommendationCounts, observeToolStart, observeToolResult } from '../lib/run-record.mjs'
 import { createCommentSender } from '../lib/comment-send.mjs'
+import { resolveTarget } from '../lib/peers.mjs'
+import { normalizeSendResult } from '../lib/send-result.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(HERE, '..')
@@ -89,6 +91,7 @@ const run = (cmd, args, timeout = 240_000) => {
     status: r.status ?? -1,
     stdout: String(r.stdout || ''),
     stderr: String(r.stderr || r.error || ''),
+    timedOut: Boolean(r.error && (r.error.code === 'ETIMEDOUT' || /timed? ?out/i.test(String(r.error.message || r.error)))),
   }
 }
 
@@ -331,8 +334,8 @@ const TOOLS = [
       type: 'object',
       properties: {
         aweme_id: { type: 'string', description: '视频 ID（19 位）；不给就用最近一轮清单里的' },
-        to: { type: 'string', description: '好友昵称（只用于显示）；留空用配置 dmTo' },
-        to_id: { type: 'string', description: '好友稳定 id（sec_uid）；重名时必须给；留空用配置 dmToId' },
+        to: { type: 'string', description: '好友昵称（只用于显示）；留空时若也没给 to_id 才用配置主收件人' },
+        to_id: { type: 'string', description: '⭐ 好友稳定 id（sec_uid）；重名时必须给；只给 to_id 也能定位（不用昵称）' },
         top: { type: 'number', description: '不给 aweme_id 时发清单前 N 条（默认 1，最多 3）' },
         reason: { type: 'string', description: '卡片之后单独发的一条正文：为什么值得看（≤300 字）' },
         reason_delay_sec: { type: 'number', description: '卡片发出后隔几秒再发 reason（默认 5）' },
@@ -344,8 +347,8 @@ const TOOLS = [
       const bad = needLogin() || needSetup()
       if (bad) return bad
       const cfg = config()
-      const to = String(args?.to || cfg.dmTo || '').trim()
-      const toId = String(args?.to_id || cfg.dmToId || '').trim()
+      // ⭐ 1-1：统一目标解析（只给一个时绝不补配置里的另一个字段）
+      const { to, toId } = resolveTarget(args, cfg)
       if (!to && !toId) return { ok: false, error: '不知道发给谁', hint: '传 to / to_id，或让使用者在设置里填「私信发给谁」+「稳定 ID」' }
       let ids = []
       if (args?.aweme_id) ids = [String(args.aweme_id).trim()]
@@ -368,18 +371,24 @@ const TOOLS = [
       }
       const sent = []
       for (let i = 0; i < ids.length; i++) {
-        const argv = [ids[i], to]
-        if (toId) argv.push('--to-id', toId)
+        const argv = [ids[i], ...(to ? [to] : []), ...(toId ? ['--to-id', toId] : [])]
         const r = runNode('card-share.mjs', argv, 200_000)
-        const j = pickJson(r.stdout) || { ok: false, aweme_id: ids[i] }
+        const j = pickJson(r.stdout) || (r.timedOut
+          ? { ok: false, aweme_id: ids[i], error: '发送器超时，结果未知；请先核实，勿重复发送', outcome_unknown: true, clicked: true }
+          : { ok: false, aweme_id: ids[i] })
         sent.push({ j, r })
         if (!(j && j.ok)) break
         if (i < ids.length - 1) await sleep(2200)
       }
-      const okN = sent.filter((x) => x.j && x.j.sent).length
+      const normalized = sent.map(({ j, r }) => {
+        const n = normalizeSendResult('card', j)
+        return { ...n, raw: j, run: r }
+      })
+      const okN = normalized.filter((x) => x.sent === true).length
       const reasonText = String(args?.reason || '').trim()
       let reason = null
-      if (okN && reasonText) {
+      // 只有全部卡片都确认发出才补 reason（部分失败时那句话会指向不清楚）
+      if (okN === ids.length && reasonText) {
         const gap = Math.max(0, Math.min(Number(args?.reason_delay_sec ?? 5) || 0, 60))
         if (gap > 0) await sleep(gap * 1000)
         const rArgs = []
@@ -387,19 +396,23 @@ const TOOLS = [
         if (toId) rArgs.push('--to-id', toId)
         rArgs.push('--text', reasonText)
         const r3 = runNode('im-send.mjs', rArgs, 240_000)
-        reason = pickJson(r3.stdout) || { ok: false, error: '理由那一条没返回可解析结果', ...explain(null, r3) }
+        const rj = pickJson(r3.stdout)
+        reason = rj ? normalizeSendResult('dm', rj) : { ok: false, sent: false, error: '理由那一条没返回可解析结果', ...explain(null, r3) }
       }
-      const failed = sent.filter((x) => !(x.j && x.j.sent)).map((x) => explain(x.j, x.r))
+      const failed = normalized.filter((x) => x.sent !== true).map((x) => explain(x.raw, x.run))
       return {
         ok: okN === ids.length && (!reason || reason.ok),
         sent: okN, total: ids.length, to,
-        results: sent.map(({ j, r }) => ({ aweme_id: j.aweme_id, ok: !!j.ok, sent: !!j.sent,
-          outcome_unknown: Boolean(j.outcome_unknown || j.sent === undefined || j.sent && j.after?.toast !== true), ...explain(j, r) })),
+        results: normalized.map((x) => ({
+          aweme_id: x.aweme_id || x.raw?.aweme_id, ok: x.ok, sent: x.sent,
+          outcome_unknown: x.uncertain, definitely_not_sent: x.definitely_not_sent,
+          readback: x.readback, ...explain(x.raw, x.run),
+        })),
         // ⭐ 失败原因同时提到顶层：调用方（人）不会挨个翻 results
         ...(failed[0]?.error ? { error: failed[0].error } : {}),
         ...(failed[0]?.hint ? { hint: failed[0].hint } : {}),
         reason: reason || undefined,
-        note: '卡片是否真的落地，请让使用者自己在抖音里看一眼（这个 MCP 版没做回读）',
+        note: 'sent=true 表示已回读确认卡片出现在「我发的」里；outcome_unknown=true 表示点了但没确认，请先核实、勿重发',
       }
     },
   },
@@ -411,8 +424,8 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        to: { type: 'string', description: '好友昵称（只用于显示）；留空用配置 dmTo' },
-        to_id: { type: 'string', description: '好友稳定 id（sec_uid）；留空用配置 dmToId' },
+        to: { type: 'string', description: '好友昵称（只用于显示）；留空时若也没给 to_id 才用配置主收件人' },
+        to_id: { type: 'string', description: '⭐ 好友稳定 id（sec_uid）；只给 to_id 时不会补配置昵称' },
         text: { type: 'string', description: '私信正文' },
         dry: { type: 'boolean', description: '只验证通道，不真发' },
         confirm: { type: 'boolean', description: '🔴 必须由使用者当场同意后传 true，否则只回草稿' },
@@ -423,8 +436,7 @@ const TOOLS = [
       const bad = needLogin() || needSetup()
       if (bad) return bad
       const cfg = config()
-      const to = String(args?.to || cfg.dmTo || '').trim()
-      const toId = String(args?.to_id || cfg.dmToId || '').trim()
+      const { to, toId } = resolveTarget(args, cfg)
       if (!to && !toId) return { ok: false, error: '不知道发给谁', hint: '传 to / to_id，或让使用者在设置里填私信对象' }
       const text = String(args?.text || '').trim()
       if (!text) return { ok: false, error: '正文为空' }
@@ -437,7 +449,11 @@ const TOOLS = [
       argv.push('--text', text)
       if (args?.dry) argv.push('--dry')
       const r = runNode('im-send.mjs', argv, 240_000)
-      return pickJson(r.stdout) || pyFail(r, '发送器没返回可解析结果')
+      const j = pickJson(r.stdout)
+      if (j) return normalizeSendResult('dm', j)
+      return r.timedOut
+        ? { ok: false, sent: false, outcome_unknown: true, uncertain: true, error: '发送器超时，结果未知；请先核实，勿重复发送' }
+        : pyFail(r, '发送器没返回可解析结果')
     },
   },
   {
@@ -520,8 +536,8 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        to: { type: 'string', description: '会话昵称；留空用配置 dmTo' },
-        to_id: { type: 'string', description: '稳定 id（sec_uid）；重名时给' },
+        to: { type: 'string', description: '会话昵称；留空时若也没给 to_id 才用配置主收件人' },
+        to_id: { type: 'string', description: '⭐ 稳定 id（sec_uid）；重名时必须给；只给 to_id 不会补配置昵称' },
         limit: { type: 'number', description: '返回最近几条（默认 30，最多 60）' },
       },
       additionalProperties: false,
@@ -530,8 +546,7 @@ const TOOLS = [
       const bad = needLogin() || needSetup()
       if (bad) return bad
       const cfg = config()
-      const to = String(args?.to || cfg.dmTo || '').trim()
-      const toId = String(args?.to_id || cfg.dmToId || '').trim()
+      const { to, toId } = resolveTarget(args, cfg)
       if (!to && !toId) return { ok: false, error: '不知道读谁的会话' }
       const argv = ['--read']
       if (to) argv.push('--to', to)
@@ -640,7 +655,15 @@ const TOOLS = [
       const r = runNode('comment-mention-ui.mjs', argv, 300_000)
       const j = pickJson(r.stdout)
       if (!j) return pyFail(r, '真 @ 执行器没返回可解析结果')
-      return j
+      // ⭐ 1-3：编辑器清空 ≠ 成功；只有 visible===true 才算 sent
+      const n = normalizeSendResult('mention', j)
+      return {
+        ...j, ...n, mode: 'ui', mention_verified: n.sent, sent: n.sent, ok: n.sent,
+        outcome_unknown: n.uncertain, definitely_not_sent: n.definitely_not_sent,
+        note: n.sent ? '真 @ 已发布并回读确认可见；UI 路径拿不到 cid（删不掉）'
+          : n.uncertain ? '已点击发布，但回读确认不了是否可见 —— 请先核实，勿重复发送'
+            : '没有发出去（可重试）',
+      }
     },
   },
   {
@@ -663,6 +686,13 @@ const nativeReply = TOOLS.find((tool) => tool.name === 'douyin_comment_reply')
 const nativeReplyHandler = nativeReply.handler
 const guardedReply = createCommentSender({ home: HOME, execute: nativeReplyHandler })
 nativeReply.handler = (args) => args?.confirm === true ? guardedReply(args) : nativeReplyHandler(args)
+// ⭐ 1-3：真 @ 也走同一套发送幂等闸（以前 MCP 的 mention 完全绕过 comment-send，重复点击会重复发）
+const nativeMention = TOOLS.find((tool) => tool.name === 'douyin_comment_mention')
+const nativeMentionHandler = nativeMention.handler
+const guardedMention = createCommentSender({ home: HOME, execute: (a) => nativeMentionHandler({ ...a, name: a.mention_name ?? a.name }) })
+nativeMention.handler = (args) => args?.confirm === true && args?.dry !== true
+  ? guardedMention({ ...args, mode: 'ui', mention_name: args?.name })
+  : nativeMentionHandler(args)
 
 /* ─────────────────────────── JSON-RPC / MCP 传输 ─────────────────────────── */
 

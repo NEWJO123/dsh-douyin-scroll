@@ -102,7 +102,9 @@ function harness(options = {}) {
         const { __clearKeys, ...patch } = body
         config = { ...config, ...patch }
       }
-      response = { ok: true, config: clone(config) }
+      response = { ok: true, config: clone(config),
+        ...(method === 'POST' && data.configRescued ? { rescued: data.configRescued } : {}),
+        ...(method === 'POST' && data.configHost ? { host: data.configHost } : {}) }
     } else if (path === '/status') {
       if (data.statusError) throw new Error('读取设置失败')
       response = { ok: true, version: '9.9.9', home: 'H:/dy', ...state, counts: data.counts, pickedToday: data.counts.total, report: 'H:/dy/out/today.md', nextWindow: { startsAt: EPOCH + 86_400_000, endsAt: EPOCH + 90_000_000, label: '中午' } }
@@ -836,6 +838,62 @@ await scenario('桌宠隔离与真 @ 工具约定继续有效', async () => {
   assert.match(backend, /douyin_comment_mention/)
   assert.doesNotMatch(backend, /mode = "ui"|mode="ui"/)
   const h = harness(); await h.flush(); assert.ok(!h.text().includes('联动桌宠')); h.dispose()
+})
+
+/* ── 2026-12-23 彻底修复的界面回归（3-3/3-4/3-5/1-5/2-1） ── */
+await scenario('3-3 自动找带 __clearKeys 真清空 dshBin；被空值保护拦下时明说没清空', async () => {
+  const h = harness({ config: { dshBin: 'C:\\\\old\\\\cli.js' } }); await h.flush(); await h.click('帮助与排查')
+  const auto = h.nodes(h.area('help')).find((n) => n.tag === 'button' && h.text(n) === '自动找')
+  await h.clickNode(auto)
+  const body = h.calls.filter((c) => c.path === '/config' && c.method === 'POST').at(-1).body
+  assert.equal(body.dshBin, ''); assert.deepEqual(body.__clearKeys, ['dshBin'])
+  const h2 = harness({ data: { configRescued: ['dshBin'] } }); await h2.flush(); await h2.click('帮助与排查')
+  const input = h2.nodes(h2.area('help')).find((n) => n.tag === 'input' && String(n.props.placeholder).includes('cli.js'))
+  await h2.change(input, 'C:\\\\new\\\\cli.js'); await h2.click('保存', 'help')
+  assert.match(h2.text(h2.area('help')), /被空值保护拦下.*没有清空/)
+  h.dispose(); h2.dispose()
+})
+await scenario('3-4 体检返回空 items 时显示「检查失败」，不再宣布运行环境检查通过', async () => {
+  const h = harness({ data: { doctor: { ok: false, items: [], must_fix: [], error: '体检脚本没返回完整结果' } } })
+  await h.flush(); await h.click('检查环境', 'setup')
+  assert.match(h.text(h.area('setup')), /检查失败/)
+  assert.doesNotMatch(h.text(h.area('setup')), /运行环境检查通过/)
+  h.dispose()
+})
+await scenario('3-5 首次查询失败会继续轮询；断线后两次查无任务 ⇒ 转可重试；4xx 直接失败可重试', async () => {
+  // ① 首次 GET 失败 ⇒ 继续轮询直到恢复（以前 ready 永远 false）
+  const h = harness({ data: { aiStatusError: true } }); await h.flush(); await h.click('读取消息'); await h.clickNode(h.attr('data-dy-inbox-dm'))
+  assert.match(h.text(h.area('messages')), /回复状态暂不可用/)
+  h.data.aiStatusError = false; await h.poll(2500)
+  assert.ok(!h.button('DSH 回复').props.disabled, '首次读取恢复后按钮应可点')
+  h.dispose()
+  // ② POST 断线 ⇒ unconfirmed；连续两次空 GET ⇒ 转 failed 可重试（不再永久「正在查询处理结果」）
+  const h2 = harness({ data: { aiReply: async () => { throw new Error('连接中断') } } }); await h2.flush(); await h2.click('读取消息'); await h2.clickNode(h2.attr('data-dy-inbox-dm'))
+  await h2.click('DSH 回复'); assert.match(h2.text(h2.area('messages')), /暂未确认处理结果|服务端没有任务记录/)
+  await h2.poll(2500); await h2.poll(2500); assert.match(h2.text(h2.area('messages')), /服务端没有任务记录/)
+  assert.ok(!h2.button('DSH 回复').props.disabled, '确认无任务后应可重试')
+  h2.dispose()
+  // ③ 4xx 明确拒绝 ⇒ 直接失败可重试，不造 unconfirmed
+  const h3 = harness({ data: { aiReply: async () => { const e = new Error('HTTP 400'); e.status = 400; throw e } } })
+  await h3.flush(); await h3.click('读取消息'); await h3.clickNode(h3.attr('data-dy-inbox-dm'))
+  await h3.click('DSH 回复'); assert.match(h3.text(h3.area('messages')), /服务端拒绝了这次回复/)
+  assert.ok(!h3.button('DSH 回复').props.disabled)
+  h3.dispose()
+})
+await scenario('1-5 只填过昵称的收件人再点带 sec_uid 的同名项 ⇒ 原地升级不新增一行', async () => {
+  const h = harness({ config: { dmPeers: [{ nick: '测试好友', sec_uid: '' }] } }); await h.flush()
+  await h.click('管理接收人')
+  const option = h.nodes().find((n) => n.props.role === 'checkbox' && n.props['aria-label'] === '测试好友')
+  await h.clickNode(option)
+  assert.equal(h.config.dmPeers.length, 1, '不能新增重复的一行')
+  assert.equal(h.config.dmPeers[0].sec_uid, 'MS4wLjABAAAA_test1')
+  h.dispose()
+})
+await scenario('2-1 空候选轮：面板显示「本轮没有候选」而不是「尚未确认」', async () => {
+  const h = harness({ data: { round: round('empty', { result: { recommendations: 0, reportUpdated: false, sends: emptySends(), validated: false, empty: true }, warnings: ['本轮没有取得候选'] }) } })
+  await h.flush()
+  assert.match(h.text(h.area('run')), /本轮没有候选/)
+  h.dispose()
 })
 
 console.log(`\n渲染检查：${passed} 个场景通过${process.exitCode ? '，存在失败' : ''}`)

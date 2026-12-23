@@ -1098,7 +1098,8 @@ try {
   if (/placement/.test(idx)) ok('index.js 把 placement 透传给调用方')
   else bad('index.js 把落位信息吞了 —— 模型看不到"到底进没进楼"')
   // 三态：读不到 ≠ 失败
-  if (/不等于没进楼|不正于没进楼|verified: false/.test(cm)) ok('comment-api.mjs 重读不到时是三态（不谎报失败也不谎报成功）')
+  const cmp = readIf(join(here, 'lib', 'comment-placement.mjs'))
+  if (/不等于没进楼|不正于没进楼|verified: false/.test(cmp)) ok('comment-api.mjs 重读不到时是三态（不谎报失败也不谎报成功）')
   else bad('comment-api.mjs 重读不到时只有两态 —— 会谎报失败')
 
   /**
@@ -1415,7 +1416,7 @@ try {
     if (r.status === 0) ok(`配置读取单测通过（${line.replace('结果：', '').trim()}）`)
     else bad(`配置读取单测失败：${out.split('\n').filter((l) => l.includes('❌')).slice(0, 3).join(' ') || String(r.stderr || '').slice(0, 200)}`)
     const idxCfg = readIf(join(here, 'index.js'))
-    if (/__removePeer/.test(idxCfg) && /settings\.mutate/.test(idxCfg) && /op: 'unset', path: \[field, userIdx\]/.test(idxCfg)) {
+    if (/__removePeer/.test(idxCfg) && /settings\.mutate/.test(idxCfg) && /op: 'unset'/.test(idxCfg) && /path: \[field, i\]/.test(idxCfg)) {
       ok('#22 列表删除走 settings.mutate 的 unset 路径（不再整表回写）')
     } else bad('#22 列表删除没走 settings.mutate 路径')
     const cliCfg = readIf(join(here, 'client.js'))
@@ -1645,7 +1646,7 @@ try {
    *    ⇒ 打开报告第一眼是"没跑成"，还得专门写「挪横幅」的代码（围栏配对那种补丁）。
    *    根子是一个文件当三个用。现在失败写独立文件，日报永远是干净的，补丁整个不需要存在。
    */
-  if (/const writeFailureRecord = /.test(idx) && /failed-\$\{dayKey\(\)\}\.md/.test(idx)) ok('失败轮次诊断写独立文件 failed-<日期>.md（不占日报）')
+  if (/const writeFailureRecord = /.test(idx) && /failed-\$\{day(?:Key\(\))?\}\.md/.test(idx)) ok('失败轮次诊断写独立文件 failed-<日期>.md（不占日报）')
   else bad('失败诊断还在写进日报 —— 先失败后成功时报告第一眼又是"没跑成"')
   if (!/demoteStaleFailureBanner|stubReportIfMissing/.test(idx)) ok('「补横幅 + 挪横幅」的修补代码已删（根子治了，补丁不需要存在）')
   else bad('stubReportIfMissing / demoteStaleFailureBanner 又回来了 —— 占位横幅机制别再回来')
@@ -1782,7 +1783,7 @@ try {
 
   // #8② MCP 层吞 error = 排障成本放大器
   const mcpText = readFileSync(join(here, 'tools', 'mcp-server.mjs'), 'utf8')
-  if (/const explain =/.test(mcpText) && /stderr_tail/.test(mcpText) && /\.\.\.explain\(j, r\)/.test(mcpText)) {
+  if (/const explain =/.test(mcpText) && /stderr_tail/.test(mcpText) && /\.\.\.explain\(/.test(mcpText)) {
     ok('MCP 层把子脚本的 error / hint / stderr_tail 原样透出')
   } else bad('MCP 层又把 error 吞了（Issue #8②）')
 
@@ -1934,7 +1935,7 @@ ok('未登录时定时器不自动值班（新装机不再「装上去就卡死�
     const fn = i >= 0 ? idx.slice(i, i + 1200) : ''
     if (!fn) bad('找不到 spawnTo —— 装依赖的实现被大改过，需要人工确认')
     // 必须真的把 timeoutMs 用在 setTimeout 里、并在超时时 kill 且 resolve（只写个默认值不算数）
-    else if (/setTimeout\(\s*\(\)\s*=>\s*\{[\s\S]{0,400}?timeoutMs/.test(fn) && /clearTimeout/.test(fn) && /kill\(/.test(fn) && /finish\(1,/.test(fn)) {
+    else if (/setTimeout\(\s*\(\)\s*=>\s*\{[\s\S]{0,400}?timeoutMs/.test(fn) && /clearTimeout/.test(fn) && /killTree\(|kill\(/.test(fn) && /finish\(1,/.test(fn)) {
       ok('装依赖的 spawnTo 带超时 + 超时会 kill 并结束（卡住的 pip install 不会让「安装中…」永久挂着）')
     } else bad('spawnTo 的超时没有真正生效（timeoutMs 要用于 setTimeout，超时要 kill + 结束 Promise）—— pip 卡住时安装永远结束不了')
   }
@@ -2176,6 +2177,38 @@ else warn('没找到 Chrome / Edge / Chromium —— 发私信 / 卡片 / 评论
 const dsh = spawnSync(process.platform === 'win32' ? 'where' : 'which', ['dsh'], { encoding: 'utf8' })
 if (dsh.status === 0) ok('dsh 在 PATH 里')
 else warn('dsh 不在 PATH —— 桌面版正常（插件会自动去应用目录找）；npm 装的请确认 PATH')
+
+/* ── 7. 彻底修复回归测试（2026-12-23）—— 每个都是可证伪的独立单测 ── */
+console.log('\n7. 彻底修复回归测试')
+try {
+  const suites = [
+    'tools/peers-test.mjs', 'tools/process-test.mjs', 'tools/send-result-test.mjs',
+    'tools/comment-placement-test.mjs', 'tools/card-target-test.mjs', 'tools/comment-send-test.mjs',
+    'tools/run-record-test.mjs', 'tools/state-test.mjs',
+  ]
+  for (const suite of suites) {
+    const r = spawnSync(process.execPath, [join(here, suite)], { encoding: 'utf8', timeout: 180_000 })
+    if (r.status === 0) ok(`新回归单测通过：${suite}`)
+    else bad(`新回归单测失败：${suite} —— ${String(r.stderr || r.stdout || '').split('\n').find((l) => /✖|fail|Error/.test(l)) || '见输出'}`)
+  }
+  const pyExe = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3')
+  const fpTest = spawnSync(pyExe, [join(here, 'tools', 'forward-pick-test.py')], { encoding: 'utf8', timeout: 120_000,
+    env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' } })
+  if (fpTest.status === 0 && /全部通过/.test(fpTest.stdout || '')) ok('新回归单测通过：tools/forward-pick-test.py')
+  else bad(`新回归单测失败：tools/forward-pick-test.py —— ${String(fpTest.stderr || fpTest.stdout || '').slice(0, 200)}`)
+  // 结构性负向守卫：不允许再把旧 bug 的关键形态写回来
+  const idxNow = readIf(join(here, 'index.js'))
+  const mcpNow = readIf(join(here, 'tools', 'mcp-server.mjs'))
+  const csNow = readIf(join(here, 'tools', 'card-share.mjs'))
+  if (!/args\?\.to \|\| cfg\.dmTo/.test(mcpNow) && /resolveTarget\(/.test(mcpNow)) ok('MCP 目标解析走共享 resolveTarget（不再各自兜底）')
+  else bad('MCP 目标解析又分叉了 —— to/to_id 各自兜底会发错人')
+  if (/const spawnCapture = [\s\S]{0,160}spawnCaptureLib/.test(idxNow) && /killTree\(/.test(idxNow)) ok('index.js 子进程走 lib/process 的 spawnCapture + killTree')
+  else bad('index.js 又回去裸 spawnCapture / child.kill() —— 超时不杀进程树')
+  if (/controller\.abort|AbortController/.test(idxNow) && /activePrepController/.test(idxNow)) ok('prep 阶段有 AbortController 看门狗')
+  else bad('prep 阶段没有看门狗 —— 卡死会无限等')
+  if (!/sent: true, aweme_id: AID, to: WHO, panel/.test(csNow) && /judgeCardReadback/.test(csNow)) ok('card-share 的 sent 不再硬编码（走回读判定）')
+  else bad('card-share 又硬编码 sent:true 了 —— 回读被丢弃')
+} catch (e) { bad(`彻底修复回归测试跑不起来：${e.message}`) }
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`)
 if (fail > 0) {

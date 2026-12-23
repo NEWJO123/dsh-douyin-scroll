@@ -33,10 +33,10 @@ const hostDeps = await loadHostDeps()
 const z = hostDeps.z
 const defineTool = hostDeps.defineTool
 import { spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unwatchFile, watchFile, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unwatchFile, watchFile, writeFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { WINDOWS, stateDirOf, readJson, readJsonLoose, writeJson, ensureHomeFiles, ensureCharter, charterPath, inWindow, dayKey, redactCookie } from './lib/state.mjs'
+import { WINDOWS, stateDirOf, readJson, readJsonLoose, readJsonChecked, writeJson, ensureHomeFiles, ensureCharter, charterPath, inWindow, dayKey, redactCookie } from './lib/state.mjs'
 import { mergeLiveConfig } from './lib/config-live.mjs'
 import { saveCookie, readCookie, hasCredential, credentialInfo, clearCredential, cookiePath } from './lib/credential.mjs'
 import { venvPython as venvPythonPath } from './lib/paths.mjs'
@@ -45,8 +45,11 @@ import { sendToast, picksBody } from './lib/toast.mjs'
 import { readRunProgress, reportPicks } from './lib/run-status.mjs'
 import { ALL_DAYS, autoEnabled, scheduleDays, scheduledWindows, schedulePatchError, remapUsedWindows } from './lib/schedule.mjs'
 import { beginRound, readRecord, writeRecord, recordEvent, finishRound, submitRoundResult,
-  recommendationCounts, dayRecommendations, roundIsBusy, safeLog } from './lib/run-record.mjs'
+  recommendationCounts, dayRecommendations, roundBusy, roundIsBusy, ROUND_STALE_MS, safeLog } from './lib/run-record.mjs'
 import { createCommentSender } from './lib/comment-send.mjs'
+import { resolveTarget, normalizePeers, removePeers, migrateLegacyPeers, cleanPeer, matchesPeer } from './lib/peers.mjs'
+import { normalizeSendResult } from './lib/send-result.mjs'
+import { spawnCapture as spawnCaptureLib, killTree } from './lib/process.mjs'
 import { createDmReplyService, generateDmReply, loadReplyPersona } from './lib/dm-reply.mjs'
 import { createCommentAiReplyService, createCommentEvidenceCache, generateCommentReply } from './lib/comment-ai-reply.mjs'
 import { setupFiles, probeImports, PY_IMPORT_PROBE, PY_PACKAGES } from './lib/setup-health.mjs'
@@ -449,6 +452,19 @@ export function apply(ctx, config) {
     for (const k of Object.keys(patch)) if (k !== '__clearKeys') rest[k] = patch[k]
     return { patch: rest, cleared }
   }
+  /** atPeers 去重：只保留非空昵称，同名只留一条（顺序不变） */
+  const normalizeAtPeers = (list) => {
+    const seen = new Set()
+    const out = []
+    for (const p of Array.isArray(list) ? list : []) {
+      if (!p || typeof p !== 'object' || Array.isArray(p)) continue
+      const nick = String(p.nick || '').trim()
+      if (!nick || seen.has(nick)) continue
+      seen.add(nick)
+      out.push({ nick })
+    }
+    return out
+  }
   const normalize = (src, base) => {
     const out = { ...base }
     for (const k of Object.keys(base)) {
@@ -456,7 +472,7 @@ export function apply(ctx, config) {
       if (v === undefined || v === null) continue
       if (Array.isArray(base[k])) {
         if (!Array.isArray(v)) continue
-        out[k] = k === 'scheduleDays' ? scheduleDays(v) : OBJECT_ARRAYS.has(k)
+        out[k] = k === 'scheduleDays' ? scheduleDays(v) : k === 'dmPeers' ? normalizePeers(v) : k === 'atPeers' ? normalizeAtPeers(v) : OBJECT_ARRAYS.has(k)
           ? v.filter((x) => x && typeof x === 'object' && !Array.isArray(x))
           : v.filter((x) => typeof x === 'string')
       }
@@ -533,10 +549,32 @@ export function apply(ctx, config) {
     return row
   }
   const savedCfg = () => {
-    const saved = readJson(cfgFile, {})
+    const disk = readJsonChecked(cfgFile, {})
+    const saved = disk.ok && disk.value && typeof disk.value === 'object' && !Array.isArray(disk.value) ? disk.value : {}
     const out = normalize(saved, { ...DEFAULTS })
     out.autoEnabled = autoEnabled({ ...out, autoEnabled: saved.autoEnabled })
     return out
+  }
+  /**
+   * ⭐ C-6：config.json 损坏时**先备份、拒绝覆盖**（以前 readJson 返回 {} ⇒ 下次保存整份刷成默认值）。
+   *    同一份损坏文件只备份一次（按 mtime+size 去重），日志说清楚备份在哪。
+   */
+  let cfgCorruptInfo = null
+  const configDiskState = () => {
+    const chk = readJsonChecked(cfgFile, null)
+    if (!chk.corrupt) { cfgCorruptInfo = null; return { corrupt: false, value: chk.exists ? chk.value : null } }
+    let sig = ''
+    try { const st = statSync(cfgFile); sig = `${st.mtimeMs}:${st.size}` } catch { sig = String(Date.now()) }
+    if (!cfgCorruptInfo || cfgCorruptInfo.sig !== sig) {
+      let backup = ''
+      try {
+        backup = cfgFile + '.corrupt-' + new Date().toISOString().replace(/[:.]/g, '-')
+        copyFileSync(cfgFile, backup)
+      } catch { backup = '' }
+      cfgCorruptInfo = { sig, error: chk.error, backup }
+      log(`⚠️ config.json 无法解析（${chk.error}）—— 已备份到 ${backup || '(备份失败)'}；修好之前不会用默认值覆盖它`)
+    }
+    return { corrupt: true, value: null, error: chk.error, backup: cfgCorruptInfo.backup }
   }
   /**
    * 🔴🔴🔴 合并规则的核心（2026-10-25 事故后重写，别改回去）：
@@ -560,6 +598,8 @@ export function apply(ctx, config) {
    *   - 不再把 apply(ctx, config) 的静态 config 当“当前的活值”。
    */
   const loadCfg = () => {
+    const disk = configDiskState()
+    if (disk.corrupt) return clampPatch({ ...DEFAULTS })
     const saved = savedCfg()
     const mtime = cfgFileMtime()
     const diskChanged = cfgMtimeSeen !== null && mtime !== cfgMtimeSeen
@@ -606,31 +646,40 @@ export function apply(ctx, config) {
    * 旧配置 dmTo/dmToId 启动时一次性迁成列表第一个人（listen=true，行为不变）。
    */
   try {
-    const peers = Array.isArray(cfg.dmPeers) ? cfg.dmPeers : []
-    const legacyTo = String(cfg.dmTo || '').trim()
-    const legacyId = String(cfg.dmToId || '').trim()
-    if (!peers.length && (legacyTo || legacyId)) {
-      const migrated = [{ nick: legacyTo, sec_uid: legacyId, listen: true }]
-      const onDisk = readJson(cfgFile, {})
-      onDisk.dmPeers = migrated
-      writeJson(cfgFile, onDisk)
-      cfg.dmPeers = migrated
-      log(`私信对象已迁移成列表（1 人：${legacyTo || legacyId}，听他的话=开）—— 老配置 dmTo/dmToId 原样保留兜底`)
+    // ⭐ 3-1：只看**原始 config.json** 做一次性迁移；已有 dmPeers 键 ⇒ 旧 dmTo/dmToId 一律清掉
+    //    （用户删空后不会复活；旧字段只在"从未迁移过的老配置"里当来源用一次）
+    const rawDisk = readJsonChecked(cfgFile, {})
+    const raw = rawDisk.ok && rawDisk.value && typeof rawDisk.value === 'object' && !Array.isArray(rawDisk.value) ? rawDisk.value : {}
+    if (!rawDisk.corrupt) {
+      // 兼容「旧值只在 DSH 设置表单里（config.json 没写过）」的用户：
+      // 原始没有 dmPeers 键时，才把合并后的 cfg.dmTo/dmToId 当迁移来源；有 dmPeers 键就绝不看旧字段。
+      const noPeersKey = !Object.prototype.hasOwnProperty.call(raw, 'dmPeers')
+      const cfgLegacy = cleanPeer({ nick: cfg.dmTo, sec_uid: cfg.dmToId })
+      const rawForMig = noPeersKey && !raw.dmTo && !raw.dmToId && (cfgLegacy.nick || cfgLegacy.sec_uid)
+        ? { ...raw, dmTo: cfgLegacy.nick, dmToId: cfgLegacy.sec_uid } : raw
+      const mig = migrateLegacyPeers(rawForMig)
+      if (mig.patch) {
+        writeJson(cfgFile, { ...rawForMig, ...mig.patch })
+        cfgMtimeSeen = cfgFileMtime()
+        log(mig.action === 'migrated'
+          ? `私信对象已迁移成列表（1 人：${mig.peers[0]?.nick || mig.peers[0]?.sec_uid}）—— 旧 dmTo/dmToId 已清空`
+          : mig.action === 'cleared-legacy'
+            ? '配置自愈：dmPeers 已存在 ⇒ 清掉遗留的 dmTo/dmToId（删空后不会复活）'
+            : '配置自愈：dmPeers 去重/规范化')
+      }
+      if (mig.action !== 'none') {
+        cfg.dmPeers = mig.peers
+        cfg.dmTo = ''; cfg.dmToId = ''
+      }
     }
   } catch (e) { log(`dmPeers 迁移失败（不影响旧配置工作）：${e?.message ?? e}`) }
 
-  /** 全部私信对象：dmPeers 优先；空的拿旧 dmTo/dmToId 兜底（迁移失败也不丢收件人）
+  /** 全部私信对象：**只认规范化后的 dmPeers**（旧 dmTo/dmToId 不再兜底 —— 3-1 删空不复活）
    *  ⭐ 0.5.7（主人定稿）：listen 开关删除 —— 列表只管「发给谁」，聊天模式 = 谁私信都接 */
-  const dmPeersOf = () => {
-    const peers = (Array.isArray(cfg.dmPeers) ? cfg.dmPeers : [])
-      .map((p) => ({ nick: String(p?.nick || '').trim(), sec_uid: String(p?.sec_uid || '').trim() }))
-      .filter((p) => p.nick || p.sec_uid)
-    if (peers.length) return peers
-    const t = String(cfg.dmTo || '').trim()
-    const i = String(cfg.dmToId || '').trim()
-    return (t || i) ? [{ nick: t, sec_uid: i }] : []
-  }
+  const dmPeersOf = () => normalizePeers(cfg.dmPeers)
   const dmPrimary = () => dmPeersOf()[0] || { nick: '', sec_uid: '' }
+  /** 统一目标解析（DSH 工具）：只认 dmPeers，不让 DSH 表单里残留的旧 dmTo/dmToId 复活 */
+  const resolveDutyTarget = (args = {}) => resolveTarget(args, { dmPeers: dmPeersOf() })
   /**
    * 🔴🔴🔴 2026-10-26 凌晨最后一块补丁：**挂载时自己把开关恢复回上次的状态**。
    *
@@ -714,8 +763,29 @@ export function apply(ctx, config) {
    */
   const saveCfg = (patch, opts = {}) => {
     const cleared = Array.isArray(opts?.cleared) ? opts.cleared : []   // 明确要清空的数组字段（面板显式口子）
+    const disk = configDiskState()
+    if (disk.corrupt) {
+      return { ok: false, error: `config.json 损坏，已备份到 ${disk.backup || '同目录'}；修好/删除损坏文件前不会覆盖它` }
+    }
+    const hasKey = (k) => Boolean(patch && typeof patch === 'object' && Object.prototype.hasOwnProperty.call(patch, k))
     Object.assign(cfg, normalize(patch, cfg))
-    const onDisk = readJson(cfgFile, {})
+    // ⭐ 3-1/1-5：dmPeers 与旧 dmTo/dmToId 不再并存 —— 写列表就清旧字段；
+    //    写旧字段（兼容旧调用）就合并进 dmPeers 后清掉旧字段；任何清空都会同步清。
+    if (hasKey('dmPeers')) {
+      cfg.dmPeers = normalizePeers(cfg.dmPeers)
+      cfg.dmTo = ''; cfg.dmToId = ''
+    } else if (hasKey('dmTo') || hasKey('dmToId')) {
+      const legacy = cleanPeer({
+        nick: hasKey('dmTo') ? patch.dmTo : cfg.dmTo,
+        sec_uid: hasKey('dmToId') ? patch.dmToId : cfg.dmToId,
+      })
+      if (legacy.nick || legacy.sec_uid) cfg.dmPeers = normalizePeers([...dmPeersOf(), legacy])
+      cfg.dmTo = ''; cfg.dmToId = ''
+    }
+    // 任何一次落盘都不再留旧字段（旧值只在从未迁移的配置里当来源用一次）
+    if (Array.isArray(cfg.dmPeers)) { cfg.dmTo = ''; cfg.dmToId = '' }
+    if (hasKey('atPeers')) cfg.atPeers = normalizeAtPeers(cfg.atPeers)
+    const onDisk = readJsonChecked(cfgFile, {}).value || {}
     // ① 通用空值保护：所有字符串字段，空的不许盖掉磁盘上的非空值
     const rescued = []
     for (const k of Object.keys(DEFAULTS)) {
@@ -783,6 +853,7 @@ export function apply(ctx, config) {
     if (!keepIntent && patch && Object.prototype.hasOwnProperty.call(patch, 'chatWatch')) {
       writeChatIntent(cfg.chatWatch === true)
     }
+    return { ok: true, rescued }
   }
   const saveCfgHost = async (patch) => {
     const attempt = async (fresh) => {
@@ -809,8 +880,13 @@ export function apply(ctx, config) {
     if (scheduleError) return { error: scheduleError }
     const prevChatWatch = Boolean(cfg.chatWatch)   // 变更前值（判断"开关刚被打开"用）
     const clean = clampPatch(patch)
+    // 写 dmPeers 时同步把旧字段清掉（DSH 表单里也不留旧值）
+    if ('dmPeers' in clean) { clean.dmTo = ''; clean.dmToId = '' }
     const previousSchedule = { ...cfg }
-    saveCfg(clean, { cleared })
+    const saved = saveCfg(clean, { cleared })
+    if (!saved.ok) return { error: saved.error }
+    // 空值保护拦下了字段：本地保住旧值、DSH 表单也不能被同步成"空" ⇒ 直接返回 rescued 警告
+    if (saved.rescued && saved.rescued.length) return { clean, host: { ok: true, mode: 'local' }, rescued: saved.rescued }
     if (['noon', 'night', 'windows', 'scheduleDays'].some((key) => key in clean)) {
       const stateFile = join(stateDir, 'state.json')
       const state = readJson(stateFile, {})
@@ -832,7 +908,7 @@ export function apply(ctx, config) {
       t.unref?.()
     }
     const host = await saveCfgHost(clean)
-    return { clean, host }
+    return { clean, host, rescued: saved.rescued || [] }
   }
 
   /**
@@ -904,9 +980,12 @@ export function apply(ctx, config) {
       try {
         const child = spawn(py, ['-c', PY_IMPORT_PROBE], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: pyEnv() })
         let out = ''
+        const probeTimer = setTimeout(() => { try { killTree(child.pid) } catch { /* ignore */ } }, 30_000)
+        probeTimer.unref?.()
         child.stdout?.on('data', (b) => { out += String(b) })
-        child.on('error', (e) => { venvReadyCache = { key, at: Date.now(), value: false, probing: false }; log(`venv 探针起不来：${e?.message ?? e}`) })
+        child.on('error', (e) => { clearTimeout(probeTimer); venvReadyCache = { key, at: Date.now(), value: false, probing: false }; log(`venv 探针起不来：${e?.message ?? e}`) })
         child.on('exit', (code) => {
+          clearTimeout(probeTimer)
           let ok = false
           try { const j = JSON.parse(out || '{}'); ok = PY_PACKAGES.every((n) => j[n]?.ok === true) } catch { ok = false }
           venvReadyCache = { key, at: Date.now(), value: ok, probing: false }
@@ -961,8 +1040,8 @@ export function apply(ctx, config) {
     timer = setTimeout(() => {
       const sec = Math.round(timeoutMs / 1000)
       sink(`\n⏱ 超过 ${sec} 秒还没结束 —— 强制结束（多半是网络卡在镜像站/代理上）\n`)
-      try { c.kill('SIGTERM') } catch { /* 已经退了 */ }
-      setTimeout(() => { try { if (!done) c.kill('SIGKILL') } catch { /* 忽略 */ } }, 5000).unref?.()
+      try { killTree(c.pid) } catch { /* 已经退了 */ }
+      setTimeout(() => { try { if (!done) killTree(c.pid) } catch { /* 忽略 */ } }, 5000).unref?.()
       finish(1, `⏱ 这一步超时（${sec}s）已中止 —— 换网络/代理后重新点「装主依赖」即可，已装的部分不会重装\n`)
     }, timeoutMs)
     timer.unref?.()
@@ -976,7 +1055,7 @@ export function apply(ctx, config) {
       const c = spawn(cmd, ['--version'], { windowsHide: true, stdio: 'ignore' })
       c.on('exit', (code) => finish(code === 0))
       c.on('error', () => finish(false))
-      timer = setTimeout(() => { try { c.kill('SIGKILL') } catch { /* 已退 */ } finish(false) }, 20_000)
+      timer = setTimeout(() => { try { killTree(c.pid) } catch { /* 已退 */ } finish(false) }, 20_000)
       timer.unref?.()
     } catch { finish(false) }
   })
@@ -1118,32 +1197,9 @@ export function apply(ctx, config) {
    *    换成 spawn + await：调用方语义不变（还是拿到 {status, stdout, stderr} 再继续），
    *    但宿主全程活着。超时语义对齐 spawnSync（到点先 TERM 再 KILL，status 记 -1）。
    */
-  const spawnCapture = (cmd, args, { timeout = 240_000, env } = {}) => new Promise((resolve) => {
-    let child
-    try {
-      child = spawn(cmd, args, { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
-    } catch (e) {
-      return resolve({ status: -1, stdout: '', stderr: String(e?.message ?? e) })
-    }
-    let stdout = '', stderr = '', done = false
-    const kill = (sig) => { try { child.kill(sig) } catch { /* 已经没了 */ } }
-    const timer = setTimeout(() => {
-      if (done) return
-      kill()
-      setTimeout(() => { if (!done) kill('SIGKILL') }, 10_000).unref?.()
-    }, timeout)
-    timer.unref?.()
-    const finish = (status, note) => {
-      if (done) return
-      done = true
-      clearTimeout(timer)
-      resolve({ status: status ?? -1, stdout, stderr: stderr + (note ? (stderr ? '\n' : '') + note : '') })
-    }
-    child.stdout?.on('data', (b) => { stdout += String(b) })
-    child.stderr?.on('data', (b) => { stderr += String(b) })
-    child.on('error', (e) => finish(-1, `起不来：${e?.message ?? e}`))
-    child.on('close', (code) => finish(code, ''))
-  })
+  // ⭐ 2-2/C-3：统一走 lib/process.mjs —— 硬 deadline + 杀整棵进程树 + exit 兜底（永不 hang）
+  const spawnCapture = (cmd, args, { timeout = 240_000, env, signal } = {}) =>
+    spawnCaptureLib(cmd, args, { timeout, env, signal })
 
   /**
    * ⭐ 走无头浏览器的脚本互斥（2026-10-31）：以前 spawnSync 把宿主冻住，物理上不会并发；
@@ -1165,11 +1221,12 @@ export function apply(ctx, config) {
    * ⚠️ 2026-10-22：这里以前写死 `IM_CDP_PORT: '9334'` —— 那等于把 lib/chrome.mjs 的
    *    端口自动探测**废掉**（强制 9334，撞上就死）。现在只注入家目录，端口交给 lib 自己找。
    */
-  const runNodeToolUnlocked = async (script, args = [], { timeout = 240_000 } = {}) => {
+  const runNodeToolUnlocked = async (script, args = [], { timeout = 240_000, signal } = {}) => {
     const f = join(pluginDir, 'tools', script)
     if (!existsSync(f)) return { status: -1, stdout: '', stderr: `缺少 tools/${script}` }
     return spawnCapture(process.execPath, [f, ...args], {
       timeout,
+      signal,
       env: pyEnv({ DOUYIN_HOME: stateDir }),
     })
   }
@@ -1180,12 +1237,13 @@ export function apply(ctx, config) {
    *    5 个 bb-browser/cookie 驱动。那套东西一个都没跑通过真数据，还被「必须开浏览器」绑着；
    *    现在采集/发送全走「HTTP + 无头 Chrome」，那些全删了。
    */
-  const runPy = async (script, args = [], { timeout = 240_000 } = {}) => {
+  const runPy = async (script, args = [], { timeout = 240_000, signal } = {}) => {
     const f = join(pluginDir, 'tools', script)
     if (!existsSync(f)) return { status: -1, stdout: '', stderr: `缺少 tools/${script}` }
     const py = existsSync(venvPython()) ? venvPython() : (cfg.pythonPath || 'python')
     return spawnCapture(py, [f, ...args], {
       timeout,
+      signal,
       env: pyEnv({ DOUYIN_HOME: stateDir }),
     })
   }
@@ -1589,9 +1647,7 @@ export function apply(ctx, config) {
       //    否则快路径拿 A 的 sec_uid 匹配、顶着 B 的昵称返回（「私信发给谁读取不到」的根因）。
       //    传了昵称 ⇒ to_id 留空按昵称找；传了 to_id ⇒ to 留空别冒用配置昵称；两个都没传才用配置默认。
       //    0.5.5：配置默认 = dmPeers 列表的主联系人（第一个）。
-      const prim = dmPrimary()
-      const to = String(args.to || (args.to_id ? '' : prim.nick) || '').trim()
-      const toId = String(args.to_id || (args.to ? '' : prim.sec_uid) || '').trim()
+      const { to, toId } = resolveDutyTarget(args)
       if (!to && !toId) return { ok: false, error: '不知道发给谁', hint: '传 to / to_id，或在设置里填「私信发给谁」+「稳定 ID」' }
       let file = ''
       if (args.from_list) {
@@ -1619,8 +1675,14 @@ export function apply(ctx, config) {
       else argv.push('--text', text)
       if (args.dry) argv.push('--dry')
       const r = await runNodeTool('im-send.mjs', argv, { timeout: 240_000 })
-      const res = pickJson(r.stdout)
-      if (!res) return { ok: false, error: '发送器没返回可解析结果', stdout: r.stdout.slice(0, 400), stderr: r.stderr.slice(0, 400) }
+      const raw = pickJson(r.stdout)
+      if (!raw) {
+        const unknown = Boolean(r.timedOut || r.aborted)
+        return unknown
+          ? { ok: false, sent: false, outcome_unknown: true, uncertain: true, error: '发送器超时/被中断，结果未知；请先核实，勿重复发送', stdout: r.stdout.slice(0, 400), stderr: r.stderr.slice(0, 400) }
+          : { ok: false, error: '发送器没返回可解析结果', stdout: r.stdout.slice(0, 400), stderr: r.stderr.slice(0, 400) }
+      }
+      const res = normalizeSendResult('dm', raw)
       if (res.ok) log(`dm -> ${res.to || to}${res.to_sec_uid ? ' (' + res.to_sec_uid + ')' : ''}: ${res.sent ? '已发送' : res.dry ? 'dry-run' : '未发送'}（${res.len} 字）`)
       if (res.sent) noteDm('text', res.to_sec_uid || toId)
       // ⭐ 发出去的话要进记忆 —— 不然下次读私信会以为这句话是凭空出现的
@@ -1655,9 +1717,7 @@ export function apply(ctx, config) {
     async execute(args = {}) {
       // 🔴 0.5.4 修：同 douyin_dm —— 昵称和稳定 id 不许各兜各的默认（会张冠李戴）
       //    0.5.5：配置默认 = dmPeers 列表的主联系人（第一个）。
-      const prim = dmPrimary()
-      const to = String(args.to || (args.to_id ? '' : prim.nick) || '').trim()
-      const toId = String(args.to_id || (args.to ? '' : prim.sec_uid) || '').trim()
+      const { to, toId } = resolveDutyTarget(args)
       if (!to && !toId) return { ok: false, error: '不知道发给谁', hint: '传 to / to_id，或在设置里填「私信发给谁」+「稳定 ID」' }
       const reasonText = String(args.reason || '').trim()
       const gapSec = args.reason_delay_sec === undefined ? 5 : Math.max(0, Math.min(Number(args.reason_delay_sec) || 0, 60))
@@ -1697,15 +1757,20 @@ export function apply(ctx, config) {
       }
       const results = []
       for (const id of ids) {
-        const argv = [id, to]
-        if (toId) argv.push('--to-id', toId)
-        const r = await runNodeTool('card-share.mjs', argv, { timeout: 200_000 })
+        const argv = [id, ...(to ? [to] : []), ...(toId ? ['--to-id', toId] : [])]
+        const r = await runNodeTool('card-share.mjs', argv, { timeout: 240_000 })
         const j = pickJson(r.stdout)
-        results.push(j || { ok: false, aweme_id: id, stdout: r.stdout.slice(0, 300), stderr: r.stderr.slice(0, 200) })
-        if (!(j && j.ok)) break
+        const timedOut = Boolean(r.timedOut || r.aborted)
+        const n = normalizeSendResult('card', j || { ok: false, aweme_id: id,
+          error: timedOut ? '发送器超时/被中断，结果未知；请先核实，勿重复发送' : '发送器没返回可解析结果',
+          outcome_unknown: timedOut, clicked: timedOut ? true : undefined, definitely_not_sent: !timedOut,
+          stdout: r.stdout.slice(0, 300), stderr: r.stderr.slice(0, 200) })
+        results.push({ ...n, aweme_id: id })
+        if (!n.sent) break
         await new Promise((res) => setTimeout(res, 2200))
       }
-      const sentN = results.filter((x) => x && x.sent).length
+      const sentN = results.filter((x) => x.sent === true).length
+      const allSent = sentN === ids.length
       // ⭐ 回读核实 —— 以前只验「分享面板关掉了」，那什么都证明不了。
       //    现在把会话读一遍，确认这张卡片真的出现在「我发的」消息里（aweType=800 + 同一个视频 id）。
       let readback = null
@@ -1732,13 +1797,14 @@ export function apply(ctx, config) {
         }
       }
       const verified = !!(readback && readback.ok && readback.checked.every((c) => c.in_my_messages))
-      if (sentN) noteDm('card', toId)
+      const readbackVerified = readback && readback.ok ? verified : null
+      if (sentN) noteDm('card', toId || results.find((x) => x.to_sec_uid)?.to_sec_uid || '')
 
       // ⭐ 卡片之后隔几秒，补一句「为什么值得你看」。
       //    光一张卡片过去，对方只看到封面和标题，不知道你想让他注意哪儿 —— 理由才是分享这件事的一半。
       //    只在卡片**核实通过**之后才发：卡片都没落地就说"我为什么发给你"，对方会一头雾水。
       let reasonResult = null
-      if (verified && reasonText) {
+      if (allSent && reasonText) {
         if (gapSec > 0) await new Promise((res) => setTimeout(res, gapSec * 1000))
         const rArgs = []
         if (to) rArgs.push('--to', to)
@@ -1746,13 +1812,14 @@ export function apply(ctx, config) {
         rArgs.push('--text', reasonText)
         const r3 = await runNodeTool('im-send.mjs', rArgs, { timeout: 240_000 })
         const j3 = pickJson(r3.stdout)
-        reasonResult = j3
+        const n3 = j3 ? normalizeSendResult('dm', j3) : null
+        reasonResult = n3
           ? {
-            ok: !!j3.ok, sent: !!j3.sent, len: reasonText.length,
-            readback: !!j3.readback, my_msg_before: j3.my_msg_before, my_msg_after: j3.my_msg_after,
-            newest_from: j3.newest_from, error: j3.error,
+            ok: n3.ok, sent: n3.sent, uncertain: n3.uncertain, len: reasonText.length,
+            readback: !!n3.readback, my_msg_before: n3.my_msg_before, my_msg_after: n3.my_msg_after,
+            newest_from: n3.newest_from, error: n3.error,
           }
-          : { ok: false, error: '理由那一条没返回可解析结果', stderr: String(r3.stderr || '').slice(0, 200) }
+          : { ok: false, sent: false, error: '理由那一条没返回可解析结果', stderr: String(r3.stderr || '').slice(0, 200) }
         if (reasonResult.ok) log(`share-card reason -> ${to || toId}: 已发送（卡片后隔 ${gapSec}s，${reasonText.length} 字）`)
         else log(`share-card reason 发送失败：${reasonResult.error || '未知'}`)
       }
@@ -1760,7 +1827,7 @@ export function apply(ctx, config) {
       // ⭐ 分享卡片也要进记忆（同时记"发的是哪个视频"）—— 聊过什么、发过什么都要有据可查
       if (sentN) {
         try {
-          const secUid = String(toId || '').trim()
+          const secUid = String(toId || results.find((x) => x.sent && x.to_sec_uid)?.to_sec_uid || '').trim()
           if (secUid) {
             for (const r of results) {
               if (!r || !r.sent) continue
@@ -1772,17 +1839,20 @@ export function apply(ctx, config) {
         } catch (e) { log(`记分享记忆失败（不影响已发出）：${e?.message ?? e}`) }
       }
 
-      const allOk = sentN === ids.length && verified && (!reasonResult || reasonResult.ok)
-      if (sentN) log(`share-card -> ${to}: 发出 ${sentN}/${ids.length} 张卡片，回读${verified ? '核实通过' : '未核实'}${reasonResult ? '，理由' + (reasonResult.ok ? '已发' : '失败') : ''}`)
+      const allOk = allSent && (!reasonResult || reasonResult.ok)
+      if (sentN) log(`share-card -> ${to}: 发出 ${sentN}/${ids.length} 张卡片（脚本回读${allSent ? '确认' : '未全确认'}；会话回读${readbackVerified === null ? '失败' : readbackVerified ? '一致' : '不一致'}）${reasonResult ? '，理由' + (reasonResult.ok ? '已发' : '失败') : ''}`)
       return {
-        ok: allOk, sent: sentN, total: ids.length, to,
+        ok: allOk, sent: sentN, total: ids.length, to, to_id: toId || undefined,
         readback,
+        readback_verified: readbackVerified,
         reason: reasonResult || undefined,
-        reason_skipped: (verified && !reasonText) ? '没给 reason —— 只发了卡片，后面一句话都没跟上' : undefined,
+        reason_skipped: (allSent && !reasonText) ? '没给 reason —— 只发了卡片，后面一句话都没跟上' : undefined,
         order_warning: orderWarn || undefined,
-        results: results.map((x) => ({ aweme_id: x.aweme_id, ok: !!x.ok, sent: !!x.sent, error: x.error })),
-        hint: verified ? undefined
-          : (sentN ? '面板已经发出去点击了，但回读没在「我发的」消息里找到这张卡片 —— 别跟用户说发出去了，也没发理由' : undefined),
+        results: results.map((x) => ({ aweme_id: x.aweme_id, ok: x.ok, sent: x.sent,
+          outcome_unknown: x.uncertain, definitely_not_sent: x.definitely_not_sent, readback: x.readback, error: x.error })),
+        hint: allSent
+          ? (readbackVerified === false ? '卡片已按脚本回读确认发出，但会话整体回读没看到（可能列表截断）—— 建议人工确认一眼' : undefined)
+          : (sentN ? '部分卡片没确认发出（结果未知的不要自动重试，先核实）；未确认的不补理由' : undefined),
       }
     },
   })
@@ -2012,24 +2082,39 @@ export function apply(ctx, config) {
         }
         const mArgs = ['--aweme', aweme, '--name', mentionName, '--text', text, ...workFlags(args)]
         const mr = await runNodeTool('comment-mention-ui.mjs', mArgs, { timeout: 300_000 })
-        const mres = pickJson(mr.stdout)
-        if (!mres) {
+        const mraw = pickJson(mr.stdout)
+        if (!mraw) {
           return { ok: false, mode, error: '真 @ 执行器没返回可解析结果', stdout: String(mr.stdout || '').slice(0, 400), stderr: String(mr.stderr || '').slice(0, 300) }
         }
-        markSent(stateDir, 'ui')
-        if (mres.ok) {
+        /**
+         * ⭐ 1-3：真 @ 没有服务端 cid —— 只有「编辑器清空 + 回读确认可见」才算成功。
+         *    点了但看不到/没结论 ⇒ outcome_unknown（不算成功、不重发、待核实）。
+         */
+        const m = normalizeSendResult('mention', mraw)
+        const readback = (m.attempted || m.published)
+          ? await readbackAfter(stateDir, aweme, { text, cid: '', work_url: mraw.work_url || args.work_url, aweme_type: mraw.aweme_type ?? args.aweme_type })
+          : null
+        const verified = m.sent === true || (m.published === true && readback?.state === 'visible')
+        const uncertain = !verified && (m.uncertain === true || m.published === true)
+        const definitelyNotSent = !verified && !uncertain && (m.definitely_not_sent === true || m.ok === false)
+        if (m.attempted || m.published) markSent(stateDir, 'ui')
+        if (verified) {
           log(`comment-mention-ui -> ${aweme}: 真 @${mentionName} 已发布（UI 点选）`)
           try {
             noteMyComment(stateDir, aweme, { text, mention: mentionName })
             if (replyTo) markSeen(stateDir, aweme, [replyTo])
           } catch { /* 记不上不影响发 */ }
         }
-        const readback = await readbackAfter(stateDir, aweme, { text, cid: '', work_url: mres.work_url || args.work_url, aweme_type: mres.aweme_type ?? args.aweme_type })
         return {
-          ...mres, mode, mention_verified: Boolean(mres.ok), readback,
-          note: mres.ok
-            ? '真 @ 走的是 UI 点选，sec_uid 保住了（对方会收到通知）。⚠️ UI 路径**拿不到 cid**，所以删不掉也查不到，回读只能按正文片段找'
-            : undefined,
+          ...mraw, ...m, mode,
+          ok: verified, sent: verified, mention_verified: verified,
+          outcome_unknown: uncertain, uncertain, definitely_not_sent: definitelyNotSent,
+          attempted: m.attempted === true, published: m.published === true, readback,
+          note: verified
+            ? '真 @ 已发布并回读确认可见；UI 路径拿不到 cid（删不掉），回读只能按正文片段找'
+            : uncertain
+              ? '已点击发布，但回读确认不了是否可见 —— 结果待核实，请勿重复发送'
+              : (m.attempted || m.published) ? '点了发布但编辑器内容还在 —— 这次没有发出去，可以重试' : undefined,
         }
       }
 
@@ -2293,9 +2378,7 @@ export function apply(ctx, config) {
       //    （评论区「私信发给谁读取不到」就是这个）。传了昵称 ⇒ to_id 留空走浏览器按昵称找；
       //    要快路径请显式传 to_id。args 两个都没传 ⇒ 才一起用配置默认（同一个人，无错位）。
       //    0.5.5：配置默认 = dmPeers 列表的主联系人（第一个）。
-      const prim = dmPrimary()
-      const to = String(args.to || (args.to_id ? '' : prim.nick) || '').trim()
-      const toId = String(args.to_id || (args.to ? '' : prim.sec_uid) || '').trim()
+      const { to, toId } = resolveDutyTarget(args)
       if (!to && !toId) return { ok: false, error: '不知道读谁的会话', hint: '传 to / to_id，或在设置里填私信对象' }
       const limit = Math.max(1, Math.min(Number(args.limit) || 30, 60))
 
@@ -2448,7 +2531,11 @@ export function apply(ctx, config) {
     name: 'douyin_run',
     description: '**立刻跑一轮**（不等窗口）：起一个 headless 会话，把 duty.md 交给它去刷、写报告。',
     parameters: {},
-    async execute() { return { ok: true, ...runDuty('manual') } },
+    async execute() {
+      // ⭐ 3-x：只有真的启动了才 ok:true（以前被挡住也回 ok:true，调用方以为开跑了）
+      const r = runDuty('manual')
+      return { ...r, ok: r?.started === true }
+    },
   })
 
   tool({
@@ -2501,17 +2588,21 @@ export function apply(ctx, config) {
     name: 'douyin_config',
     description: '读 / 改「刷抖音」的设置。不给 patch 就是读；给了就改。'
       + '**只认 schema 里真有的字段**，别的键一律丢掉（塞一个未知键会让 DSH 那边整批拒绝）。'
-      + '私信投递是这两个：`dmTo`（昵称，只显示用）+ `dmToId`（**稳定 id，真正决定发给谁**）。'
-      + '例：`{"perDay":5,"noon":true,"night":true,"keywords":["搞笑","猫"],"dmTo":"示例好友","dmToId":"MS4wLjABAAAA…"}`',
+      + '私信投递用 `dmPeers` 列表：`[{"nick":"示例好友","sec_uid":"MS4wLjABAAAA…"}]`（可多人；旧 `dmTo`/`dmToId` 仍兼容写入，会合并进列表并清空旧字段）。'
+      + '要清空字符串/数组字段必须带 `__clearKeys`（例：`{"dmPeers":[],"__clearKeys":["dmPeers"]}`）；否则空值会被空值保护拦下（返回 `rescued` 会列出）。'
+      + '例：`{"perDay":5,"noon":true,"night":true,"keywords":["搞笑","猫"],"dmPeers":[{"nick":"示例好友","sec_uid":"MS4wLjABAAAA…"}]}`',
     parameters: { patch: { type: 'object', additionalProperties: true, description: '要改的字段（可省）' } },
     async execute(args) {
       let host = null
+      let rescued = []
       if (args?.patch && typeof args.patch === 'object' && !Array.isArray(args.patch)) {
         const saved = await persistCfg(args.patch)
         if (saved.error) return { ok: false, error: saved.error }
         host = saved.host
+        rescued = saved.rescued || []
       }
-      return { ok: true, config: cfg, windows: WINDOWS, home: stateDir, venvReady: venvReadyNow(), host }
+      return { ok: true, config: cfg, windows: WINDOWS, home: stateDir, venvReady: venvReadyNow(), host,
+        ...(rescued.length ? { rescued } : {}) }
     },
   })
 
@@ -2837,6 +2928,7 @@ const TRANSIENT_RE = /请求被拦截|Illegal API invocation|unapproved channel|
   const runHeadlessProbe = (dsh, overlay) => new Promise((resolve) => {
     let out = ''
     let settled = false
+    let exitTimer = null
     const done = (r) => { if (!settled) { settled = true; resolve(r) } }
     let child
     try {
@@ -2850,7 +2942,9 @@ const TRANSIENT_RE = /请求被拦截|Illegal API invocation|unapproved channel|
     } catch (e) { done({ ok: false, error: String(e?.message || e), out }); return }
     const cap = Math.max(20_000, Math.min(Number(process.env.DOUYIN_ROUTE_PROBE_MS) || 90_000, 180_000))
     const timer = setTimeout(() => {
-      try { child.kill() } catch { /* 已经没了 */ }
+      // ⭐ C-3：探针也是 dsh 子进程 —— 超时杀整棵树，别留孙进程
+      try { killTree(child.pid) } catch { /* 已经没了 */ }
+      setTimeout(() => { try { killTree(child.pid) } catch { /* ignore */ } }, 1500).unref?.()
       done({ ok: false, timedOut: true, out })
     }, cap)
     timer.unref?.()
@@ -2858,7 +2952,13 @@ const TRANSIENT_RE = /请求被拦截|Illegal API invocation|unapproved channel|
     child.stdout?.on('data', take)
     child.stderr?.on('data', take)
     child.on('error', (e) => { clearTimeout(timer); done({ ok: false, error: String(e?.message || e), out }) })
-    child.on('close', (code, signal) => { clearTimeout(timer); done({ ok: code === 0, code, signal, out }) })
+    child.on('exit', (code, signal) => {
+      if (settled) return
+      // 主进程退了但孙进程占着管道时 close 可能永远不来 ⇒ 1.5s 兜底收尾
+      exitTimer = setTimeout(() => { try { killTree(child.pid) } catch { /* ignore */ } done({ ok: code === 0, code, signal, out }) }, 1500)
+      exitTimer.unref?.()
+    })
+    child.on('close', (code, signal) => { clearTimeout(timer); clearTimeout(exitTimer); done({ ok: code === 0, code, signal, out }) })
   })
 
   /**
@@ -3160,7 +3260,7 @@ const TRANSIENT_RE = /请求被拦截|Illegal API invocation|unapproved channel|
           ? `这一轮**不要写日报文件**；只有真发了评论才留一句话。`
           : `日报写**完整版**（为什么值得 + 你自己的一句话）。`)
       + (cfg.reportLevel === 'off' ? '' : `⚠️ 今天那份报告里可能已有上一轮的内容 ⇒ **追加到末尾，别覆盖**。`)
-      + (cfg.reportLevel === 'off' ? '' : '⭐ 报告里**每挑中一条**，第一行必须顶格写 `### 视频ID`（例 `### 7401234567890123401`）—— 宿主**就数这些标题行**算今天挑了几条。只是提到 / 跳过 / 判断不了 的**不要**加这种标题（加了会吃掉额度）。')
+      + (cfg.reportLevel === 'off' ? '' : '⭐ 报告里**每挑中一条**，第一行必须顶格写 `### 视频ID`（例 `### 7401234567890123401`）—— 这只是**给人看的导航**；宿主记账只信结构化结果文件（`runs/<roundId>.submission.json`），不数报告标题行。只是提到 / 跳过 / 判断不了 的不要加这种标题。')
       + `\n\n📋 **这一轮的输入**：`
       + `关键词：${kwPick.take.length ? kwPick.take.join('、') : kwPick.note}`
       + (chs.length ? `；分类：${chs.join('、')}` : '')
@@ -3347,13 +3447,13 @@ const TRANSIENT_RE = /请求被拦截|Illegal API invocation|unapproved channel|
    *    先失败后成功时，成功内容压在横幅下面，还得专门写代码把横幅挪走（挪横幅那段已删）。
    *    日报只由轮次在有真内容时自己写；成功但没写报告时补一份**中性**短日报（ensureDailyReport）。
    */
-  const writeFailureRecord = (code) => {
+  const writeFailureRecord = (code, day = dayKey(), diagOverride = null) => {
     try {
-      const diag = diagnoseFailure(code)
+      const diag = diagOverride || diagnoseFailure(code)
       // 诊断结果留在内存里，通知兜底（outcome 丢失）时也能说人话
       lastFailure = diag
       if (String(cfg.reportLevel || 'full') === 'off') return
-      const f = join(outDir, `failed-${dayKey()}.md`)
+      const f = join(outDir, `failed-${day}.md`)
       let tail = ''
       try { tail = readFileSync(logFile, 'utf8').slice(-1500) } catch { /* 读不到就算了 */ }
       const stamp = new Date().toLocaleTimeString('zh-CN', { hour12: false })
@@ -3376,26 +3476,26 @@ const TRANSIENT_RE = /请求被拦截|Illegal API invocation|unapproved channel|
         '```',
         '',
       ].join('\n') + '\n', 'utf8')
-      log(`失败轮次诊断已记到 failed-${dayKey()}.md${diag ? `（原因：${diag.title}）` : ''} —— 不占用日报文件`)
+      log(`失败轮次诊断已记到 failed-${day}.md${diag ? `（原因：${diag.title}）` : ''} —— 不占用日报文件`)
     } catch (e) { log(`写失败记录失败：${e?.message ?? e}`) }
   }
 
   /** 成功收尾但当天还没有日报 ⇒ 补一份**中性**短日报（不是失败横幅），保住「当天有报告」的不变量。 */
-  const ensureDailyReport = (outcome) => {
+  const ensureDailyReport = (outcome, day = dayKey()) => {
     try {
       if (String(cfg.reportLevel || 'full') === 'off') return
-      const f = join(outDir, `${dayKey()}.md`)
+      const f = join(outDir, `${day}.md`)
       if (existsSync(f)) return
       const n = outcome?.result?.recommendations || 0
       writeFileSync(f, [
-        `# 刷抖音 · ${dayKey()}`,
+        `# 刷抖音 · ${day}`,
         '',
         `本轮已完成：结构化结果 ${n} 条（通知里已带清单）。`,
         '',
         '> 报告正文由值班那一轮生成；本段只是占位 —— 那一轮没有产出报告正文。',
         '',
       ].join('\n'), 'utf8')
-      log('本轮完成但没有报告正文 ⇒ 已补中性短日报（失败诊断在 failed-<日期>.md，互不掺和）')
+      log(`本轮完成但没有报告正文 ⇒ 已补中性短日报 out/${day}.md（失败诊断在 failed-<日期>.md，互不掺和）`)
     } catch (e) { log(`补短日报失败：${e?.message ?? e}`) }
   }
 
@@ -3450,6 +3550,10 @@ const TRANSIENT_RE = /请求被拦截|Illegal API invocation|unapproved channel|
 
   /* ⭐ 防双开：内存标记 + 落盘标记（改配置会重新挂载插件，内存标记会丢） */
   let dutyRunning = false
+  /** 正在准备的 AbortController（2-2 看门狗 / 卸载清理用） */
+  let activePrepController = null
+  /** 正在跑的 dsh 子进程（超时/卸载时 killTree 用） */
+  let activeRoundChild = null
 /**
  * ⭐ 2026-11-06：上游对 buddy 那条渠道偶发回「请求被拦截，请重新发送 Illegal API invocation
  *    from an unapproved channel」——它自己就写着「请重新发送」，同一批请求里前一条被拦、后一条正常。
@@ -3457,39 +3561,42 @@ const TRANSIENT_RE = /请求被拦截|Illegal API invocation|unapproved channel|
  */
 let transientRetries = 0
   /**
-   * 一轮的"陈旧"阈值。
-   * 🔴 2026-10-22 实测事故：夜间那轮被 429 打断后 `roundActive` 没清，
-   *    而阈值是 **30 分钟** ⇒ 接下来半小时里点「现在跑一轮」全被"上一轮还在跑"挡掉，
-   *    面板还只显示"没跑起来"，用户以为按钮坏了。
-   *    现在：
-   *      ① 阈值降到 12 分钟（比看门狗的 15 分钟略短一点点，不会误杀正常轮次）
-   *      ② 每次启动插件时**主动清一次**残留（进程重启 = 上一轮的子进程已经没了）
-   *      ③ 被挡住时把**原因和时间**一起返回，面板能显示
+   * 一轮的"陈旧"阈值（⭐ 2-3：真实生效的是 lib/run-record.mjs 的 roundBusy，20 分钟）。
+   *    看门狗 15 分钟必杀；20 分钟后任何残留标记都无条件解除（防 PID 复用 / ownerPid 永远活着）。
+   *    旧注释写 12 分钟但代码里根本没有时间判断 —— 这里改成真调用 roundBusy，并在解除时说明原因。
    */
   const roundBusyInState = () => {
     try {
       const st = readJson(dutyStateFile, {})
       if (!st || !st.roundActive) return false
-      if (!roundIsBusy(st)) {
-        bumpState({ roundActive: false, dutyRunningAt: 0 })
+      const r = roundBusy(st)
+      if (!r.busy) {
+        bumpState({ roundActive: false, dutyRunningAt: 0, childPid: 0 })
         const previous = readRecord(stateDir, st.roundId)
         if (previous && !previous.endedAt) {
           previous.phase = 'unknown'; previous.endedAt = Date.now()
-          previous.warnings.push('上轮进程已不在，未取得完整结束结果')
+          previous.warnings.push(r.reason === 'stale'
+            ? `运行标记超过 ${Math.round(ROUND_STALE_MS / 60000)} 分钟未收尾，已按陈旧解除；未取得完整结束结果`
+            : '上轮进程已不在，未取得完整结束结果')
           writeRecord(stateDir, previous)
         }
-        log('上一轮的宿主和子进程均已不在，已解除运行标记；结果仍按记录展示')
+        log(r.reason === 'stale'
+          ? `上一轮运行标记已超过 ${Math.round(ROUND_STALE_MS / 60000)} 分钟未收尾 ⇒ 按陈旧解除（不再挡新一轮）`
+          : '上一轮的宿主和子进程均已不在，已解除运行标记；结果仍按记录展示')
         return false
       }
       return true
-    } catch { return true }
+    } catch (e) {
+      log(`检查运行标记失败（按未运行处理，避免永久卡闸）：${safeLog(e?.message || e)}`)
+      return false
+    }
   }
-  /** 重载只核对所有权；不会把重载或等待时间当作任务结束。 */
+  /** 重载只核对所有权/是否超龄；不会把"刚重载"当作任务结束。 */
   const clearStaleRoundOnBoot = () => {
     try {
       const st = readJson(dutyStateFile, {})
       if (!st || !st.roundActive) return
-      if (!roundIsBusy(st)) roundBusyInState()
+      if (!roundBusy(st).busy) roundBusyInState()
       else log('插件重新加载：保留上次运行标记，尚未取得原进程的最终结果')
     } catch { /* 清不掉不影响启动 */ }
   }
@@ -3509,7 +3616,8 @@ let transientRetries = 0
       if (mode === 'file') return
       const wantToast = mode === 'toast' || mode === 'both'
       const wantHook = mode === 'webhook' || mode === 'both'
-      const f = join(outDir, `${dayKey()}.md`)
+      const day = outcome?.day || dayKey()
+      const f = join(outDir, `${day}.md`)
       const text = outcome ? outcome.reportText || '' : (() => { try { return readFileSync(f, 'utf8') } catch { return '' } })()
       const fallback = `（这一轮没有产出报告，退出码 ${code}）`
 
@@ -3521,7 +3629,9 @@ let transientRetries = 0
          */
         let title, body
         if (outcome) {
-          title = outcome.phase === 'completed' ? '刷抖音 · 本轮已完成' : outcome.phase === 'failed' ? '刷抖音 · 本轮异常结束' : '刷抖音 · 结果尚未确认'
+          title = outcome.phase === 'completed' ? '刷抖音 · 本轮已完成'
+            : outcome.phase === 'empty' ? '刷抖音 · 本轮没有候选'
+              : outcome.phase === 'failed' ? '刷抖音 · 本轮异常结束' : '刷抖音 · 结果尚未确认'
           /**
            * ⭐ 2026-11-08（数据和展示分家）：正文从**结构化 receipt**（result.picks）构造 ——
            *    《标题》·@作者 直接来自 receipt（author 由 submitRoundResult 从证据包存入）。
@@ -3529,7 +3639,10 @@ let transientRetries = 0
            */
           body = outcome.phase === 'completed'
             ? picksBody(outcome.result?.picks || [], { recommendations: outcome.result?.recommendations || 0, reportUpdated: outcome.result?.reportUpdated })
-            : (outcome.warnings || []).join('；')
+              + ((outcome.warnings || []).length ? `\n提醒：${outcome.warnings.join('；')}` : '')
+            : outcome.phase === 'empty'
+              ? ((outcome.warnings || []).join('；') || '采集源正常，但这次没有符合条件的候选')
+              : (outcome.warnings || []).join('；')
         } else if (lastFailure) {
           title = `刷抖音 · ${lastFailure.title}`
           body = String(lastFailure.fix || lastFailure.detail || '').slice(0, 200)
@@ -3550,7 +3663,7 @@ let transientRetries = 0
       const url = String(cfg.webhookUrl || '').trim()
       if (!url) { log('通知：选了 webhook 但没填地址 ⇒ 跳过'); return }
       const noticeText = outcome && outcome.phase !== 'completed' ? (outcome.warnings || []).join('；') : text || fallback
-      const { title, text: body } = condense(noticeText, { title: `刷抖音 · ${outcome?.day || dayKey()}` })
+      const { title, text: body } = condense(noticeText, { title: `刷抖音 · ${outcome?.day || day}` })
       const r = await sendWebhook({ url, preset: cfg.webhookPreset, title, markdown: body })
       log(`通知：webhook ${r.ok ? '已发送' : '失败'} → ${maskUrl(url)}${r.error ? ' / ' + r.error : ''}`)
     } catch (e) { log(`通知异常（不影响这一轮）：${e?.message ?? e}`) }
@@ -3600,20 +3713,45 @@ let transientRetries = 0
    * 任何 douyin_* 工具了 —— 而且本来也不该有：采集 + 预筛 + 算比值是**代码活**，
    * 交给模型只会烧 token、还会因为"工具失败两次"把整轮预算耗光。
    */
-  const buildEvidence = async (limit = 12) => {
+  /** 本地日期 YYYY-MM-DD 的前一天（按 round.day 算，不随跨零点漂移） */
+  const prevDayOf = (day) => {
+    const t = new Date(`${day}T12:00:00`)
+    return Number.isNaN(t.getTime()) ? dayKey(new Date(Date.now() - 86_400_000)) : dayKey(new Date(t.getTime() - 86_400_000))
+  }
+  /**
+   * 准备证据包。⭐ 2-1：区分三种结果，不再"失败也照常起模型"：
+   *   - 采集失败（脚本 exit 3 / 超时 / 异常）⇒ { ok:false, code, error, hint }
+   *   - 源正常但 0 候选 ⇒ { ok:true, count:0, emptyReason }
+   *   - 正常 ⇒ { ok:true, count:N, sources, dropped }
+   */
+  const buildEvidence = async (limit = 12, { signal, day = dayKey() } = {}) => {
     try {
       const max = Math.max(1, Math.min(Number(limit) || 12, 30))
-      const r = await runPy('forward-pick.py', ['--limit', String(max)], { timeout: 300_000 })
+      const r = await runPy('forward-pick.py', ['--limit', String(max)], { timeout: 300_000, signal })
       if (r.status !== 0) {
         // 结构化错误在 stdout（如「还没有登录」），别只读 stderr
         const j = pickJson(r.stdout)
-        return { ok: false, error: String(j?.error || r.stderr || '').slice(0, 300), hint: j?.hint }
+        const aborted = Boolean(r.aborted || signal?.aborted)
+        const timedOut = Boolean(r.timedOut || aborted)
+        return {
+          ok: false,
+          code: r.status,
+          timedOut,
+          error: timedOut
+            ? (aborted ? '准备候选超时/被取消' : '采集超时')
+            : String(j?.error || r.stderr || `采集失败（exit ${r.status}）`).slice(0, 300),
+          hint: j?.hint || '检查网络与登录状态后再试（旧清单没有被覆盖）',
+          sources: Array.isArray(j?.sources) ? j.sources : [],
+        }
       }
       let picked = {}
       try { picked = JSON.parse(readFileSync(join(stateDir, 'forward-pick.json'), 'utf8')) } catch { picked = {} }
       const rows = (Array.isArray(picked.rows) ? picked.rows : []).slice(0, max)
       const list = []
       for (let i = 0; i < rows.length; i++) {
+        if (signal?.aborted) {
+          return { ok: false, code: -1, timedOut: true, error: '准备候选超时/被取消', hint: '检查网络与登录状态后再试' }
+        }
         const x = rows[i]
         const item = {
           aweme_id: x.aweme_id, desc: x.desc, author: x.author,
@@ -3628,7 +3766,7 @@ let transientRetries = 0
         }
         // 前 5 条顺手拉一下高赞评论 —— 这是判断"好不好玩"最有力的证据
         if (i < 5 && Number(x.comment) > 0) {
-          const c = await runPy('api-comments.py', [String(x.aweme_id)], { timeout: 200_000 })
+          const c = await runPy('api-comments.py', [String(x.aweme_id)], { timeout: 200_000, signal })
           const lines = String(c.stdout || '').split('\n').filter((l) => /^\s{2}cid=/.test(l))
           item.top_comments = lines.slice(0, 5).map((s) => s.replace(/^\s+/, '').replace(/^cid=\d+\s+/, '').slice(0, 160))
         }
@@ -3637,22 +3775,31 @@ let transientRetries = 0
       // ⭐ 2026-11-11（挖坑坐实）：判重的权威数据（ledger）值班模型看不到 —— 它只看
       //    自己写的 seen.md，漏记就会把推荐流里刷出来的旧视频再挑一遍 ⇒ 提交被去重，
       //    白跑一轮。证据包里带上最近两天已推的 ID + 标题，duty.md 引导直接跳过。
-      const dayKeys = [dayKey(), dayKey(new Date(Date.now() - 86_400_000))]
+      // ⭐ 2-5：判重窗口按**本轮开始日期**（round.day）算，跨零点不漂移
+      const dayKeys = [day, prevDayOf(day)]
       const alreadyMap = new Map()
       for (const d of dayKeys) for (const p of dayRecommendations(stateDir, d)) if (!alreadyMap.has(p.id)) alreadyMap.set(p.id, String(p.title || '').slice(0, 40))
       const alreadyPicked = [...alreadyMap.entries()].map(([id, title]) => ({ id, title }))
+      const dropped = picked.dropped || {}
+      const droppedTotal = Object.values(dropped).reduce((n, v) => n + (Number(v) || 0), 0)
+      const emptyReason = list.length ? '' : (rows.length === 0
+        ? (droppedTotal > 0
+          ? `采集源正常，但候选全被硬筛掉了（${Object.entries(dropped).filter(([, v]) => v).map(([k, v]) => `${k}=${v}`).join('，')}）`
+          : '采集源正常，但推荐流/热榜这次没有返回任何候选')
+        : '候选没有通过证据整理（0 条可用）')
       writeJson(join(stateDir, 'round-evidence.json'), {
         builtAt: new Date().toISOString(),
-        sources: picked.meta || [],
-        dropped: picked.dropped || {},
+        sources: picked.sources || picked.meta || [],
+        dropped,
         thresholds: picked.thresholds || {},
         alreadyPicked,
         count: list.length,
         list,
+        emptyReason: emptyReason || undefined,
       })
-      return { ok: true, count: list.length }
+      return { ok: true, count: list.length, sources: picked.sources || picked.meta || [], dropped, emptyReason }
     } catch (e) {
-      return { ok: false, error: String(e?.message ?? e) }
+      return { ok: false, code: -1, error: String(e?.message ?? e), hint: '准备证据包时异常；本轮未启动模型' }
     }
   }
 
@@ -3662,7 +3809,7 @@ let transientRetries = 0
         /**
          * ⭐ 被挡住时要说**具体是怎样**，不能只说"上一轮还没结束"：
          *    - 已经跑了多久
-         *    - 什么时候会自己解除（12 分钟阈值）
+         *    - 什么时候会自己解除（20 分钟陈旧阈值）
          *    - 如果确实卡死了，怎么手动解除
          */
         let detail = ''
@@ -3672,7 +3819,7 @@ let transientRetries = 0
           if (at) {
             const mins = Math.round((Date.now() - at) / 60000)
             detail = `上一轮从 ${new Date(at).toLocaleString('zh-CN')} 开始，已经 ${mins} 分钟；`
-              + '尚未收到最终结束状态，请等本轮结果。'
+              + `尚未收到最终结束状态（超过 ${Math.round(ROUND_STALE_MS / 60000)} 分钟无收尾会自动解除）。`
           }
         } catch { /* 拿不到就只给通用说法 */ }
         log(`刷抖音已在跑，忽略这次触发（${why}）：${detail || '上一轮未结束'}`)
@@ -3717,11 +3864,12 @@ let transientRetries = 0
       // ⭐ 先把闸拉上（防双开），再去异步准备证据包 + 起那一轮 —— 准备证据要十几秒，
       //    同步做会把宿主卡住（HTTP 请求和定时器都在这条线程上）。
       dutyRunning = true
+      const roundStartDay = dayKey()
       const round = beginRound(stateDir, { why, budget: manual
         // ⭐ 2026-11-11：manualPerRun 直改 config.json 可以塞负数（面板有 1-30 钳制，
         //    直改绕过）—— 不钳的话手动轮的 budget 是负数，提交永远被拒，整轮白跑
         ? Math.max(1, Math.min(Math.trunc(Number(cfg.manualPerRun) || 3), 30))
-        : Math.max(1, quota - picked), reportBefore: reportTextOfDay() })
+        : Math.max(1, quota - picked), day: roundStartDay, reportBefore: reportTextOfDay(roundStartDay) })
       lastFailure = null
       bumpState({
         dutyRunningAt: round.startedAt,
@@ -3732,21 +3880,85 @@ let transientRetries = 0
         count: roundsToday() + 1,
       })
       ;(async () => {
+        const windowKey = why.startsWith('window:') ? why.slice('window:'.length) : ''
+        /** 准备失败 / 空候选的收尾：清运行标记、按策略处理时段、通知（不写假日报） */
+        const settleNoRun = ({ outcome, patch = {}, toast = true }) => {
+          try {
+            const stNow = readJson(dutyStateFile, {})
+            dutyRunning = false
+            bumpState({ dutyRunningAt: 0, roundActive: false, childPid: 0, ...patch })
+            void stNow
+          } catch (e) { log(`运行标记保存失败：${safeLog(e?.message || e)}`) }
+          if (toast) Promise.resolve(notifyRoundEnd(outcome?.phase === 'empty' ? 0 : 1, outcome)).catch((e) => log('通知异常：' + (e?.message ?? e)))
+        }
         try {
           petSay('刷抖音喽！鱼先去把候选捞回来～')
-          const ev = await buildEvidence(Math.max(1, Math.min(Number(cfg.maxPerRun) || 12, 30)))
-          const evidence = ev.ok ? readJson(join(stateDir, 'round-evidence.json'), {}) : { builtAt: new Date().toISOString(), list: [] }
+          // ⭐ 2-2：prep 阶段也要有硬 deadline（默认 25 分钟，覆盖 300s 采集 + 5×200s 评论）
+          const prepTimeoutMs = Math.max(1000, Number(process.env.DOUYIN_PREP_TIMEOUT_MS) || 25 * 60_000)
+          const prepAc = new AbortController()
+          activePrepController = prepAc
+          const prepTimer = setTimeout(() => { try { prepAc.abort() } catch { /* ignore */ } }, prepTimeoutMs)
+          prepTimer.unref?.()
+          let ev
+          try {
+            ev = await buildEvidence(Math.max(1, Math.min(Number(cfg.maxPerRun) || 12, 30)), { signal: prepAc.signal, day: round.day })
+          } finally {
+            clearTimeout(prepTimer)
+            if (activePrepController === prepAc) activePrepController = null
+          }
+          if (prepAc.signal.aborted) {
+            ev = { ok: false, code: -1, timedOut: true, error: `准备候选超时（超过 ${Math.round(prepTimeoutMs / 60000)} 分钟）`, hint: '检查网络与登录状态后重试；本轮没有启动模型' }
+          }
+          // ⭐ 2-1：采集失败 ⇒ 不起模型、不写假报告；窗口不占（退避重试，最多 2 次）
+          if (!ev || !ev.ok) {
+            const errMsg = String((ev && ev.error) || '候选采集失败').slice(0, 300)
+            log(`刷抖音开跑失败（${why}）：准备候选失败：${errMsg}`)
+            recordEvent(stateDir, round.id, { stage: 'collect', level: 'error', message: `候选未取得：${errMsg}` })
+            const outcome = finishRound(stateDir, round.id, { code: ev?.code ?? 1, error: errMsg, reportText: reportTextOfDay(round.day) })
+            const diag = { kind: 'collect_failed', title: '候选没取到', detail: errMsg,
+              fix: ev?.hint || '检查网络与登录状态后再试（本轮没有启动模型，也没有写日报）' }
+            writeFailureRecord(ev?.code ?? 1, round.day, diag)
+            const stNow = readJson(dutyStateFile, {})
+            const patch = { prepFail: { key: windowKey, at: Date.now(), error: errMsg }, prepFailKey: windowKey, prepFailCount: 1 }
+            if (windowKey) {
+              const count = (stNow.prepFailKey === windowKey ? Number(stNow.prepFailCount || 0) : 0) + 1
+              patch.prepFailCount = count
+              if (count >= 2) {
+                patch.windows = { ...(stNow.windows || {}), [windowKey]: true }
+                log(`时段 ${windowKey} 准备失败已重试 ${count} 次 ⇒ 放弃这个时段，等下一个时段`)
+              } else {
+                log(`时段 ${windowKey} 准备失败（第 ${count}/2 次）⇒ 10 分钟后自动重试，不占用时段`)
+              }
+            }
+            settleNoRun({ outcome, patch })
+            petSay('候选没捞着…这一轮先不跑，等会儿再试')
+            return
+          }
+          // ⭐ 2-1：源正常但 0 候选 ⇒ 不起模型、不写假占位；明确通知「本轮没有候选」
+          if (Number(ev.count) === 0) {
+            const whyEmpty = String(ev.emptyReason || '采集源正常，但这次没有符合条件的候选')
+            log(`证据包为空：0 条候选（${whyEmpty}）⇒ 本轮不启动模型`)
+            recordEvent(stateDir, round.id, { stage: 'collect', level: 'warning', message: `候选为 0：${whyEmpty}` })
+            round.candidates = []
+            writeRecord(stateDir, round)
+            const outcome = finishRound(stateDir, round.id, { code: 0, empty: true, reportText: reportTextOfDay(round.day) })
+            const stNow = readJson(dutyStateFile, {})
+            const patch = { prepFail: null, prepFailKey: '', prepFailCount: 0,
+              ...(windowKey ? { windows: { ...(stNow.windows || {}), [windowKey]: true } } : {}) }
+            settleNoRun({ outcome, patch })
+            petSay('推荐流里没捞到合适的，等下一轮再看看～')
+            return
+          }
+          const evidence = readJson(join(stateDir, 'round-evidence.json'), {})
           evidence.roundId = round.id
           writeJson(join(stateDir, 'round-evidence.json'), evidence)
           round.candidates = evidence.list || []
           writeRecord(stateDir, round)
-          recordEvent(stateDir, round.id, { stage: 'candidates', level: ev.ok ? 'info' : 'warning', message: ev.ok ? `已取得 ${ev.count} 条候选` : `候选未取得：${ev.error}` })
+          recordEvent(stateDir, round.id, { stage: 'candidates', level: 'info', message: `已取得 ${ev.count} 条候选` })
           const missingComments = round.candidates.slice(0, 5).filter((item) => Number(item.comment) > 0 && !item.top_comments?.length).length
           if (missingComments) recordEvent(stateDir, round.id, { stage: 'comments', level: 'warning', message: `有 ${missingComments} 条候选的评论未读取到，判断只使用已有证据` })
-          log(ev.ok
-            ? `证据包已备好：${ev.count} 条 → ${join(stateDir, 'round-evidence.json')}`
-            : `证据包没备成（${ev.error}）—— 这一轮照样起，模型会读到空包并如实写进报告`)
-          petSay(ev.ok ? `捞到 ${ev.count} 条候选，鱼在挨个看…` : '候选没捞着…鱼空着手也要把这轮跑完')
+          log(`证据包已备好：${ev.count} 条 → ${join(stateDir, 'round-evidence.json')}`)
+          petSay(`捞到 ${ev.count} 条候选，鱼在挨个看…`)
           const dsh = await resolveDsh()
           /**
            * ⭐ Issue #6②：桌面版用户机器上通常只有 `desktop`（Electron 独占，命令行用不了），
@@ -3786,10 +3998,17 @@ let transientRetries = 0
             // 这一轮的权限档（见 Config.roundPermission 的注释）。不给 ⇒ 那一轮没有 shell。
             env: pyEnv({ DOUYIN_DUTY_HOME: stateDir, DOUYIN_ROUND_ID: round.id, DOUYIN_GATEWAY_KEY: readGatewayKey(), DSH_PERMISSION_MODE: effectiveRoundPermission(), ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) }),
           })
+          activeRoundChild = child
           round.phase = 'running'; round.childPid = child.pid || 0
           try {
             writeRecord(stateDir, round)
-            bumpState({ childPid: child.pid || 0 })
+            // ⭐ C-5：只有**真的 spawn 成功**才标记该时段已用（prep 失败不占时段）；顺手清掉退避记录
+            const stSpawn = readJson(dutyStateFile, {})
+            bumpState({
+              childPid: child.pid || 0,
+              prepFail: null, prepFailKey: '', prepFailCount: 0,
+              ...(windowKey ? { windows: { ...(stSpawn.windows || {}), [windowKey]: true } } : {}),
+            })
             recordEvent(stateDir, round.id, { stage: 'running', message: '候选已交给本轮任务，正在判断和整理结果' })
           } catch (e) { log(`本轮启动记录保存失败，仍继续等待原进程结束：${safeLog(e?.message || e)}`) }
           /**
@@ -3807,9 +4026,9 @@ let transientRetries = 0
             try {
               timedOut = true
               log(`⚠️ 这一轮超过 ${timeoutMin} 分钟没结束 ⇒ 强制结束（报告可能已经写了）`)
-              child.kill()
-              // 再给 10 秒收尸，还不退就硬杀整棵子树
-              setTimeout(() => { try { child.kill('SIGKILL') } catch { /* 已经没了 */ } }, 10_000).unref?.()
+              // ⭐ C-3：杀整棵进程树（以前只 child.kill()，孙进程继续跑/占管道）
+              killTree(child.pid)
+              setTimeout(() => { try { killTree(child.pid) } catch { /* 已经没了 */ } }, 10_000).unref?.()
               recordEvent(stateDir, round.id, { stage: 'timeout', level: 'error', message: `本轮超过 ${timeoutMin} 分钟，已请求停止，仍等待进程结束` })
             } catch (e) { log(`看门狗杀进程失败：${e?.message ?? e}`) }
           }, timeoutMin * 60_000)
@@ -3833,8 +4052,8 @@ let transientRetries = 0
             stalled = true
             try {
               log(`⚠️ 这一轮 ${stallMin} 分钟没有任何输出 ⇒ 判定上游卡住，强制结束`)
-              child.kill()
-              setTimeout(() => { try { child.kill('SIGKILL') } catch { /* 已经没了 */ } }, 10_000).unref?.()
+              killTree(child.pid)
+              setTimeout(() => { try { killTree(child.pid) } catch { /* 已经没了 */ } }, 10_000).unref?.()
               recordEvent(stateDir, round.id, { stage: 'stall', level: 'error', message: `本轮 ${stallMin} 分钟无输出，已请求停止` })
             } catch (e) { log(`stall 杀手失败：${e?.message ?? e}`) }
           }, 30_000)
@@ -3842,6 +4061,7 @@ let transientRetries = 0
           child.on('close', (code, signal) => {
             clearTimeout(watchdog)
             clearInterval(stallTimer)
+            if (activeRoundChild === child) activeRoundChild = null
             /**
              * ⭐ 2026-11-05：短探测能过、真跑却死在额度/拦截上（探测那句太短，不触发计费校验；
              *    或者上游偶发风控）。这时**必须把缓存判死**，否则下一轮还会捡起这条死路。
@@ -3866,15 +4086,18 @@ let transientRetries = 0
             log(`刷抖音结束（${why}，code=${code}）`)
             if (code !== 0 && !timedOut && !stalled && !outTail.trim()) log('⚠️ 这一轮没有任何输出就退出了（上游把流掐掉 / 进程被收走）—— 日志里不会有 dsh: 报错，别以为日志漏了')
             petSay(outcome.phase === 'completed' ? '这轮挑完啦，结果已经记下了～' : '这轮结果还没有全部确认，主人看一下记录呀')
-            if (code === 0 && outcome.phase === 'completed') ensureDailyReport(outcome)
-            else writeFailureRecord(code)
+            if (outcome.phase === 'completed') ensureDailyReport(outcome, round.day)
+            else if (outcome.phase !== 'empty') writeFailureRecord(code, round.day)
             reportCfgMutation(cfgBeforeSpawn)
             rotateLogIfBig()
             try {
               const st = readJson(dutyStateFile, {})
-              const prev = st.day === dayKey() ? Number(st.picked || 0) : 0
-              const picked = countPickedToday()
-              if (picked > prev) { bumpState({ picked }); log(`今天挑到 ${picked} 条（上限 ${Number(cfg.perDay) || 0} 条）`) }
+              // ⭐ 2-5：按 round.day 记账（跨零点不会把昨天的结果写进今天的 state）
+              if (st.day === round.day && dayKey() === round.day) {
+                const prev = Number(st.picked || 0)
+                const picked = recommendationCounts(stateDir, round.day).total
+                if (picked > prev) { bumpState({ picked }); log(`${round.day} 挑到 ${picked} 条（上限 ${Number(cfg.perDay) || 0} 条）`) }
+              }
             } catch (e) { log(`数挑了几条时出错（不影响这一轮）：${e?.message ?? e}`) }
             // 通知（不阻塞、失败只记日志）
             Promise.resolve(notifyRoundEnd(code, outcome)).catch((e) => log('通知异常：' + (e?.message ?? e)))
@@ -3885,7 +4108,7 @@ let transientRetries = 0
                 const current = readJson(dutyStateFile, {})
                 if (current.roundId === round.id) {
                   dutyRunning = false
-                  bumpState({ dutyRunningAt: 0, roundActive: false, childPid: 0,
+                  bumpState({ dutyRunningAt: 0, roundActive: false, childPid: 0, prepFail: null, prepFailKey: '', prepFailCount: 0,
                     ...(finishedResult?.result?.validated ? { lastResultRoundId: round.id } : {}) })
                 }
               } catch (e) { log(`运行标记保存失败：${safeLog(e?.message || e)}`) }
@@ -3916,15 +4139,21 @@ let transientRetries = 0
           })
           child.on('error', (e) => { spawnError = String(e?.message || e); log(`刷抖音起不来：${spawnError}`) })
         } catch (e) {
-          try { finishRound(stateDir, round.id, { error: String(e?.message || e), reportText: reportTextOfDay(round.day) }) }
-          catch (writeError) { log(`本轮失败记录保存失败：${safeLog(writeError?.message || writeError)}`) }
+          activeRoundChild = null
+          let outcome = null
+          try {
+            outcome = finishRound(stateDir, round.id, { error: String(e?.message || e), reportText: reportTextOfDay(round.day) })
+            writeFailureRecord(-1, round.day, { kind: 'launch_failed', title: '这一轮没起来',
+              detail: String(e?.message || e).slice(0, 300), fix: '看 duty.log；常见原因：找不到 dsh / 模型选路失败 / 环境问题' })
+          } catch (writeError) { log(`本轮失败记录保存失败：${safeLog(writeError?.message || writeError)}`) }
           try {
             if (readJson(dutyStateFile, {}).roundId === round.id) {
               dutyRunning = false
-              bumpState({ dutyRunningAt: 0, roundActive: false })
+              bumpState({ dutyRunningAt: 0, roundActive: false, childPid: 0 })
             }
           } catch (writeError) { log(`运行标记保存失败：${safeLog(writeError?.message || writeError)}`) }
           log(`刷抖音开跑失败（${why}）：${e?.stack ?? e}`)
+          if (outcome) Promise.resolve(notifyRoundEnd(-1, outcome)).catch((notifyError) => log('通知异常：' + (notifyError?.message ?? notifyError)))
         }
       })()
       return { started: true, why, roundId: round.id, budget: round.budget, profile: cfg.headlessProfile, note: '正在准备本轮候选，结果和记录会自动更新' }
@@ -3972,10 +4201,18 @@ let transientRetries = 0
         const w = range.find((x) => x.active)
         if (!w) skip = '所有时段都关着（中午/晚上/自定义）—— 开任意一个时段，自动值班就恢复'
         else {
-          const result = runDuty(`window:${w.key}`)
-          if (result.started) bumpState({ windows: { ...(st.windows || {}), [w.key]: true } })
-          lastAutoSkip = ''
-          return
+          // ⭐ C-5/2-1：准备失败的窗口退避 10 分钟再试（同窗口最多 2 次，超过由 runDuty 标记时段已用）；
+          //    时段标记改在 runDuty **真正 spawn 成功** 时写，失败不会把整个时段吃掉。
+          const pf = st.prepFail
+          const pfAge = pf ? Date.now() - Number(pf.at || 0) : Infinity
+          if (pf && pf.key === w.key && Number(st.prepFailCount || 0) < 2 && pfAge < 10 * 60_000) {
+            const mins = Math.max(1, Math.ceil((10 * 60_000 - pfAge) / 60_000))
+            skip = `上一轮准备失败（${String(pf.error || '原因见日志').slice(0, 40)}），约 ${mins} 分钟后自动重试`
+          } else {
+            runDuty(`window:${w.key}`)
+            lastAutoSkip = ''
+            return
+          }
         }
       }
       if (skip !== lastAutoSkip) {
@@ -4257,25 +4494,12 @@ let transientRetries = 0
    * ⚠️ 报号走下面的 spawn **异步**版（2026-10-31 起 runNodeTool 也已异步化 + 浏览器互斥；
    *    这份独立实现保留不动 —— 报号的语义跟它绑着，别顺手合并）。
    */
-  const runNodeToolAsync = (script, args = [], { timeout = 240_000 } = {}) => withScriptLock(script, () => new Promise((resolve) => {
+  // ⭐ C-3：统一走 lib/process 的 spawnCapture（超时杀树 + exit 兜底）
+  const runNodeToolAsync = (script, args = [], { timeout = 240_000 } = {}) => withScriptLock(script, async () => {
     const f = join(pluginDir, 'tools', script)
-    if (!existsSync(f)) return resolve({ status: -1, stdout: '', stderr: `缺少 tools/${script}` })
-    let out = ''
-    let err = ''
-    let c
-    try {
-      c = spawn(process.execPath, [f, ...args], {
-        env: pyEnv({ DOUYIN_HOME: stateDir }),
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      })
-    } catch (e) { return resolve({ status: -1, stdout: '', stderr: String(e?.message ?? e) }) }
-    const timer = setTimeout(() => { try { c.kill() } catch { /* 已经退了就算了 */ } }, timeout)
-    c.stdout?.on?.('data', (b) => { out += String(b) })
-    c.stderr?.on?.('data', (b) => { err += String(b) })
-    c.on('error', (e) => { clearTimeout(timer); resolve({ status: -1, stdout: out, stderr: `${e?.message ?? e} ${err}`.trim() }) })
-    c.on('close', (code) => { clearTimeout(timer); resolve({ status: code ?? -1, stdout: out, stderr: err }) })
-  }))
+    if (!existsSync(f)) return { status: -1, stdout: '', stderr: `缺少 tools/${script}` }
+    return spawnCaptureLib(process.execPath, [f, ...args], { timeout, env: pyEnv({ DOUYIN_HOME: stateDir }) })
+  })
 
   const greetOnce = async (key, scene) => {
     const today = dayKey()
@@ -5075,14 +5299,36 @@ let transientRetries = 0
     res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' })
     res.end(JSON.stringify(obj))
   }
+  /**
+   * ⭐ C-6：请求体读坏/过大不再静默当 `{}`（那会让 /persona 把空 body 当"清空人设"）。
+   *    返回 `{ __bodyError: 'too_large' | 'bad_json' | 'read_error' }`，路由用 badBody 回 400。
+   */
   const readBody = (req) => new Promise((resolve) => {
     let data = ''
     let done = false
     const finish = (v) => { if (!done) { done = true; resolve(v) } }
-    req.on('data', (c) => { data += c; if (data.length > 1_000_000) { data = ''; finish({}); req.destroy() } })
-    req.on('end', () => { try { finish(JSON.parse(data || '{}')) } catch { finish({}) } })
-    req.on('error', () => finish({}))
+    req.on('data', (c) => {
+      data += c
+      if (data.length > 1_000_000) { finish({ __bodyError: 'too_large' }); try { req.destroy() } catch { /* ignore */ } }
+    })
+    req.on('end', () => {
+      const raw = data.trim()
+      if (!raw) return finish({})
+      try {
+        const v = JSON.parse(raw)
+        finish(v && typeof v === 'object' && !Array.isArray(v) ? v : { __bodyError: 'bad_json' })
+      } catch { finish({ __bodyError: 'bad_json' }) }
+    })
+    req.on('error', () => finish({ __bodyError: 'read_error' }))
   })
+  const badBody = (res, body) => {
+    if (!body || !body.__bodyError) return false
+    const msg = body.__bodyError === 'too_large' ? '请求体太大（超过 1MB），没有执行'
+      : body.__bodyError === 'read_error' ? '请求体读取中断，没有执行'
+        : '请求体不是合法的 JSON 对象，没有执行'
+    sendJson(res, 400, { ok: false, error: msg })
+    return true
+  }
 
 
   /* ─────────────── 检查更新 ───────────────
@@ -5235,6 +5481,8 @@ let transientRetries = 0
         try { return statSync(join(pluginDir, 'client.js')).mtimeMs } catch { return 0 }
       })(),
       cookieFile: cookiePath(stateDir),
+      /** ⭐ C-6：config.json 损坏时明确报出来（含备份路径），不再静默用默认值 */
+      configCorrupt: cfgCorruptInfo ? { error: cfgCorruptInfo.error, backup: cfgCorruptInfo.backup } : null,
     }
   }
 
@@ -5262,62 +5510,82 @@ let transientRetries = 0
     if (req.method === 'GET' && path === '/api/douyin-duty/config') {
       // Issue #23：面板「重新读取配置」和打开设置都先看磁盘有没有被外部改过
       refreshCfg()
-      return sendJson(res, 200, { ok: true, config: cfg, windows: WINDOWS, home: stateDir })
+      return sendJson(res, 200, { ok: true, config: cfg, windows: WINDOWS, home: stateDir,
+        config_corrupt: cfgCorruptInfo ? { error: cfgCorruptInfo.error, backup: cfgCorruptInfo.backup } : null })
     }
     if (req.method === 'POST' && path === '/api/douyin-duty/config') {
       const body = await readBody(req)
+      if (badBody(res, body)) return
       /**
        * Issue #22：列表删除走单独的路径操作，不把 stale 的整个数组回写。
        * 官方 settings.mutate 的 unset 数组索引会移除该元素（见 dsh-settings 文档）。
+       * ⭐ 3-2 修：基准用合并生效值（refreshCfg 后的 cfg，与面板 GET 一致），不再用表单值；
+       *    **先同步 DSH 表单，再写本地**；host 失败 ⇒ 本地也不改，明确报错（不出现"删了又回来"）。
        */
       if (body.__removePeer && typeof body.__removePeer === 'object') {
         const field = body.__removePeer.field === 'atPeers' ? 'atPeers' : 'dmPeers'
-        const peer = body.__removePeer.peer || {}
-        const row = settingsDesc(true)
-        const live = normalize(row?.value || cfg, { ...DEFAULTS })
-        const list = Array.isArray(live[field]) ? live[field] : []
-        const match = (p) => peer.sec_uid
-          ? String(p?.sec_uid || '') === String(peer.sec_uid)
-          : !p?.sec_uid && String(p?.nick || '') === String(peer.nick || '')
-        const idx = list.findIndex(match)
-        if (idx < 0) return sendJson(res, 200, { ok: false, error: '列表里没有这个人，刷新后再试' })
-        const next = list.slice()
-        next.splice(idx, 1)
+        const peer = cleanPeer(body.__removePeer.peer || {})
+        refreshCfg()
+        const base = field === 'atPeers' ? normalizeAtPeers(cfg[field]) : normalizePeers(cfg[field])
+        const next = field === 'atPeers'
+          ? base.filter((p) => String(p.nick || '').trim() !== peer.nick)
+          : removePeers(base, peer).next
+        if (next.length === base.length) return sendJson(res, 200, { ok: false, error: '列表里没有这个人，刷新后再试', config: cfg })
         const cleared = next.length ? [] : [field]
-        saveCfg({ [field]: next }, { cleared })
+        const row = settingsDesc(true)
         let host = { ok: true, mode: 'local' }
-        try {
-          if (row?.ns && typeof ctx.settings?.mutate === 'function') {
-            const userList = Array.isArray(row.user?.[field]) ? row.user[field] : null
-            const userIdx = userList ? userList.findIndex(match) : -1
-            if (userIdx >= 0) {
-              try {
-                await ctx.settings.mutate(row.ns, [{ op: 'unset', path: [field, userIdx] }], row.revision)
-                host = { ok: true, mode: 'mutate' }
-              } catch (eMutate) {
-                // DSH 版本或状态不允许 path unset 时，退回整组替换（官方 update 对数组是替换）
-                if (typeof ctx.settings?.update === 'function') {
-                  await ctx.settings.update(row.ns, { [field]: next }, row.revision)
-                  host = { ok: true, mode: 'update-fallback' }
-                } else throw eMutate
+        if (row?.ns && (typeof ctx.settings?.mutate === 'function' || typeof ctx.settings?.update === 'function')) {
+          try {
+            let synced = false
+            if (typeof ctx.settings?.mutate === 'function') {
+              const userList = Array.isArray(row.user?.[field]) ? row.user[field] : null
+              const idxs = []
+              if (userList) userList.forEach((p, i) => {
+                if (field === 'atPeers' ? String(p?.nick || '').trim() === peer.nick : matchesPeer(p, peer)) idxs.push(i)
+              })
+              if (idxs.length) {
+                const ops = idxs.sort((a, b) => b - a).map((i) => ({ op: 'unset', path: [field, i] }))
+                if (field === 'dmPeers' && row.user) {
+                  if (Object.prototype.hasOwnProperty.call(row.user, 'dmTo')) ops.push({ op: 'unset', path: ['dmTo'] })
+                  if (Object.prototype.hasOwnProperty.call(row.user, 'dmToId')) ops.push({ op: 'unset', path: ['dmToId'] })
+                }
+                try {
+                  await ctx.settings.mutate(row.ns, ops, row.revision)
+                  host = { ok: true, mode: 'mutate' }
+                  synced = true
+                } catch { /* 退回整组替换 */ }
               }
-            } else if (typeof ctx.settings?.update === 'function') {
-              await ctx.settings.update(row.ns, { [field]: next }, row.revision)
-              host = { ok: true, mode: 'update' }
-            } else {
-              host = { ok: false, error: 'DSH settings.update 不可用' }
             }
-          } else if (row?.ns && typeof ctx.settings?.update === 'function') {
-            await ctx.settings.update(row.ns, { [field]: next }, row.revision)
-            host = { ok: true, mode: 'update' }
-          } else {
-            host = { ok: false, error: 'DSH settings 服务不可用' }
+            if (!synced && typeof ctx.settings?.update === 'function') {
+              try {
+                await ctx.settings.update(row.ns, { [field]: next, ...(field === 'dmPeers' ? { dmTo: '', dmToId: '' } : {}) }, row.revision)
+                host = { ok: true, mode: 'update' }
+                synced = true
+              } catch (eUpd) {
+                try {
+                  // revision 冲突/表单刚变过：重读一次再整组替换（重试 1 次）
+                  const fresh = settingsDesc(true)
+                  if (fresh?.ns && fresh.revision !== row.revision) {
+                    await ctx.settings.update(fresh.ns, { [field]: next, ...(field === 'dmPeers' ? { dmTo: '', dmToId: '' } : {}) }, fresh.revision)
+                    host = { ok: true, mode: 'update-retry' }
+                    synced = true
+                  } else throw eUpd
+                } catch { throw eUpd }
+              }
+            }
+            if (!synced) host = { ok: false, error: 'DSH 表单里没有可同步的条目，且 settings.update 不可用' }
+          } catch (e) {
+            host = { ok: false, error: String(e?.message ?? e) }
           }
-        } catch (e) {
-          host = { ok: false, error: String(e?.message ?? e) }
         }
-        log(`列表删除：${field} 移除 ${peer.nick || peer.sec_uid || '?'}（DSH 那边${host.ok ? '已同步：' + host.mode : '没写成：' + host.error}）`)
-        return sendJson(res, 200, { ok: true, config: cfg, host })
+        if (!host.ok) {
+          log(`列表删除：${field} 移除 ${peer.nick || peer.sec_uid || '?'} 失败（DSH 表单没同步，本地未改）：${host.error}`)
+          return sendJson(res, 200, { ok: false, error: `DSH 表单没同步成功，本地配置也没改：${host.error}`, host, config: cfg })
+        }
+        const saved = saveCfg({ [field]: next }, { cleared })
+        if (!saved.ok) return sendJson(res, 200, { ok: false, error: saved.error, host, config: cfg })
+        log(`列表删除：${field} 移除 ${peer.nick || peer.sec_uid || '?'}（DSH 那边已同步：${host.mode}）`)
+        return sendJson(res, 200, { ok: true, config: cfg, host, rescued: saved.rescued || [] })
       }
       const patch = {}
       for (const k of Object.keys(DEFAULTS)) if (k in body) patch[k] = body[k]
@@ -5330,10 +5598,10 @@ let transientRetries = 0
        *   pet-hide.json 也在它家里 —— 面板「叫她回来」调它自己的 /api/deskpet/show。 */
       const saved = await persistCfg(patch)
       if (saved.error) return sendJson(res, 200, { ok: false, error: saved.error })
-      const { clean, host } = saved
+      const { clean, host, rescued } = saved
       log(`设置已更新：${JSON.stringify(clean)}（DSH 那边${host.ok ? '已同步' : '没写成：' + host.error}）`)
       petKeeperTick().catch((e) => log(`petKeeperTick（开关变更）异步出错：${e?.message ?? e}`))   // 联动状态变化立即反应（不等下一拍）
-      return sendJson(res, 200, { ok: true, config: cfg, host })
+      return sendJson(res, 200, { ok: true, config: cfg, host, rescued: rescued || [] })
     }
     /**
      * ⭐ 「现在跑一轮」
@@ -5768,6 +6036,7 @@ let transientRetries = 0
 
     if (req.method === 'POST' && path === '/api/douyin-duty/comment/reply') {
       const body = await readBody(req)
+      if (badBody(res, body)) return
       if (!String(body?.comment_id || '').trim()) return sendJson(res, 200, { ok: false, sent: false, error: '缺少原评论 ID，请重新读取这条消息' })
       if (!hasCredential(stateDir)) return sendJson(res, 200, { ok: false, sent: false, error: '还没登录' })
       const result = await executeCommentReply({
@@ -5779,6 +6048,7 @@ let transientRetries = 0
 
     if (req.method === 'POST' && path === '/api/douyin-duty/comment/ai-reply') {
       const body = await readBody(req)
+      if (badBody(res, body)) return
       return sendJson(res, 200, manualCommentReply.start({ aweme_id: body?.aweme_id, comment_id: body?.comment_id,
         root_comment_id: body?.root_comment_id, work_url: body?.work_url, aweme_type: body?.aweme_type, confirm: body?.confirm === true }))
     }
@@ -5790,6 +6060,7 @@ let transientRetries = 0
     /* ── ⭐ 聊天模式：读某个人的完整上下文（面板「跟他聊」用） ── */
     if (req.method === 'POST' && path === '/api/douyin-duty/chat/read') {
       const body = await readBody(req)
+      if (badBody(res, body)) return
       // 0.5.5：面板显式选谁就读谁 —— 不再兜底 cfg 单值（那是「读错人」的老根子）
       const toId = String(body?.to_id || '').trim()
       const to = String(body?.to || '').trim()
@@ -5798,6 +6069,7 @@ let transientRetries = 0
 
     if (req.method === 'POST' && path === '/api/douyin-duty/chat/reply') {
       const body = await readBody(req)
+      if (badBody(res, body)) return
       // The selected conversation and this click authorize exactly one reply; automation is unchanged.
       return sendJson(res, 200, manualDmReply.start({ to_id: body?.to_id, to: body?.to, confirm: body?.confirm === true }))
     }
@@ -5808,6 +6080,7 @@ let transientRetries = 0
     /* ── ⭐ 聊天模式：发一条（带记忆，确认后才发） ── */
     if (req.method === 'POST' && path === '/api/douyin-duty/chat/send') {
       const body = await readBody(req)
+      if (badBody(res, body)) return
       // 0.5.5：面板显式发给谁就发给谁 —— 不再兜底 cfg 单值（防张冠李戴）
       const toId = String(body?.to_id || '').trim()
       const to = String(body?.to || '').trim()
@@ -5920,10 +6193,11 @@ let transientRetries = 0
     if (req.method === 'POST' && path === '/api/douyin-duty/doctor') {
       const r = await runNodeTool('doctor.mjs', ['--json'], { timeout: 90_000 })
       const j = pickJson(r.stdout)
-      if (!j) {
+      // ⭐ 3-4：体检「成功」= 有 items 数组且非空、且没有 error；不是"能解析 JSON 就算过"
+      if (!j || !Array.isArray(j.items) || !j.items.length) {
         return sendJson(res, 200, {
           ok: false, items: [], must_fix: [],
-          error: '体检脚本没返回可解析结果',
+          error: j?.error || '体检脚本没返回完整的检查结果',
           stderr: String(r.stderr || '').slice(0, 300),
         })
       }
@@ -5979,7 +6253,10 @@ let transientRetries = 0
     }
     if (req.method === 'POST' && path === '/api/douyin-duty/persona') {
       const body = await readBody(req)
-      const text = String(body.text ?? '')
+      if (badBody(res, body)) return
+      // ⭐ C-6：只有**显式传了 text 字段**才允许清空（空 body / 缺字段绝不能当"清空人设"）
+      if (typeof body.text !== 'string') return sendJson(res, 400, { ok: false, error: '缺少 text 字段：要清空请显式传 {"text":""}' })
+      const text = body.text
       const mine = join(stateDir, 'persona.md')
       if (!text.trim()) {
         // 空 = 删掉自己那份，退回默认
@@ -6026,7 +6303,8 @@ let transientRetries = 0
         refreshCfg()
         // ① 开关
         if (!cfg.chatWatch) {
-          saveCfg({ chatWatch: true })
+          const saveWatch = saveCfg({ chatWatch: true })
+          if (!saveWatch.ok) return sendJson(res, 200, { ok: false, fixed, need_user: null, human: saveWatch.error })
           try { await saveCfgHost({ chatWatch: true }) } catch { /* 表单同步失败不影响插件自己 */ }
           fixed.push('帮你把「聊天模式」打开了')
         }
@@ -6106,7 +6384,8 @@ let transientRetries = 0
       const scope = url.searchParams.get('scope') === 'recent' ? 'recent' : 'today'
       const state = readJson(dutyStateFile, {})
       const recent = scope === 'recent' ? readRecord(stateDir, state.lastResultRoundId) : null
-      const day = recent?.day || String(url.searchParams.get('day') || dayKey()).replace(/[^0-9-]/g, '') || dayKey()
+      const currentRound = !recent ? readRecord(stateDir, state.roundId) : null
+      const day = recent?.day || String(url.searchParams.get('day') || currentRound?.day || dayKey()).replace(/[^0-9-]/g, '') || dayKey()
       const file = join(outDir, day + '.md')
       let text = ''
       let exists = false
@@ -6117,6 +6396,7 @@ let transientRetries = 0
     }
     if (req.method === 'POST' && path === '/api/douyin-duty/open') {
       const body = await readBody(req)
+      if (badBody(res, body)) return
       const dir = String(body?.what || 'out') === 'home' ? stateDir : outDir
       if (process.platform !== 'win32') return sendJson(res, 200, { ok: false, error: '这个按钮目前只做了 Windows' })
       const attempts = [
@@ -6154,7 +6434,9 @@ let transientRetries = 0
      *   面板拿 `qr_url` 直接 <img> 显示（同一个 webServer 下加了一条静态路由）。
      */
     if (req.method === 'POST' && path === '/api/douyin-duty/login/qr') {
-      const force = String((await readBody(req))?.force || '') === '1'
+      const qrBody = await readBody(req)
+      if (badBody(res, qrBody)) return
+      const force = String(qrBody?.force || '') === '1'
       // 先确保后台无头浏览器不占着 profile —— 它和扫码窗口共用一个 user-data-dir
       if (force) {
         const closed = await runNodeTool('qr-login.mjs', ['close'], { timeout: 40_000 })
@@ -6206,6 +6488,7 @@ let transientRetries = 0
     //    **异步兜底**；面板实际走下面的 /login/check 小步轮询（秒回）。
     if (req.method === 'POST' && path === '/api/douyin-duty/login/wait') {
       const body = await readBody(req)
+      if (badBody(res, body)) return
       const sec = Math.max(2, Math.min(Number(body?.seconds) || 3, 8))
       const r = await runNodeTool('qr-login.mjs', ['watch', String(sec)], { timeout: (sec + 20) * 1000 })
       const lines = String(r.stdout || '').split('\n').map((s) => s.trim()).filter(Boolean)
@@ -6262,7 +6545,9 @@ let transientRetries = 0
     // 关掉登录用的浏览器（用户嫌窗口碍事 / 出码失败要重来时）
     if (req.method === 'POST' && path === '/api/douyin-duty/login/close') {
       const r = await runNodeTool('qr-login.mjs', ['close'], { timeout: 40_000 })
-      return sendJson(res, 200, pickJson(r.stdout) || { ok: true })
+      const j = pickJson(r.stdout)
+      if (!j) return sendJson(res, 200, { ok: false, error: '关闭脚本没返回结果', detail: String(r.stderr || r.stdout || '').slice(-200) })
+      return sendJson(res, 200, j)
     }
 
     /* ⭐ 列出会话里的人（昵称 + sec_uid）—— 让用户点选"私信发给谁"，
@@ -6285,6 +6570,7 @@ let transientRetries = 0
 
     if (req.method === 'POST' && path === '/api/douyin-duty/login/save') {
       const body = await readBody(req)
+      if (badBody(res, body)) return
       const r = saveCookie(stateDir, String(body?.cookie ?? ''), log)
       log(`Cookie 已保存（${redactCookie(String(body?.cookie ?? '')).slice(0, 40)}…）`)
       return sendJson(res, 200, r)
@@ -6317,5 +6603,15 @@ let transientRetries = 0
   })
 
   ctx.effect(() => () => { try { mcp?.stop() } catch { /* 收摊 */ } }, 'douyin-duty: 收 MCP 子进程')
+  // ⭐ 2-2/C-3：插件卸载/重载时中止 prep + 杀正在跑的一轮子树（不留孤儿进程继续发消息）
+  ctx.effect(() => () => {
+    try { activePrepController?.abort() } catch { /* ignore */ }
+    try {
+      if (activeRoundChild?.pid) {
+        killTree(activeRoundChild.pid)
+        log('插件卸载/重载：已结束正在运行的一轮子进程（不留孤儿）')
+      }
+    } catch { /* ignore */ }
+  }, 'douyin-duty: 收本轮子进程')
   log(`已挂载（家=${stateDir}，采集=推荐流只读接口，python=${cfg.pythonPath}，峰谷=${cfg.peakValley ? '开' : '关'}）`)
 }
