@@ -9,6 +9,30 @@
 
 ---
 
+## 0.7.13 — 2026-12-23（三批彻底修复 + 真机复验）
+
+- **批次一 · 发错人/重复/假成功**：`lib/peers.mjs` 统一目标解析（MCP 的 `to`/`to_id`
+  不再各自兜底）；`card-share` 按 `--to-id` 的 sec_uid identity-first 定位并回读三态
+  （`sent` 必须有回读证据）；真 @ 只有编辑器清空 + `visible===true` 才算成功；dmPeers 去重/
+  昵称条目原地升级。
+- **批次二 · 白跑/卡死/静默**：`forward-pick.py` 全源失败 exit 3 且不覆盖旧清单（宿主不启模型）；
+  0 候选不启模型并明确「本轮没有候选」；`spawnCapture` 硬 deadline + `killTree` 杀整棵树 +
+  prep 25 分钟看门狗；roundBusy 20 分钟无条件 stale；legacy 迁移只跑一次；跨零点全按 `round.day`。
+- **批次三 · 配置/面板**：删空 dmPeers 不再复活 dmTo；列表删除先同步 DSH 表单再写本地；
+  `__clearKeys` / `rescued` 明示；体检判据 `items` 非空且无 error；回复任务 4xx 直接可重试、
+  两次查无任务解除永久锁。
+- **耦合项**：C-1 顶层评论可见性回读死分支；C-2 comment-send 崩溃恢复 + `comment-sends.mjs
+  --mark-not-sent` 出口；C-3 全部 `child.kill` → `killTree`；C-4 receipt-first；C-5 prep 失败
+  toast + 窗口 10 分钟退避；C-6 config 损坏先 `.corrupt-*` 备份拒绝覆盖 / readBody 400 /
+  persona 只认显式 `text:""`；C-7 Chrome 端口 profile 归属校验。
+- **验证**：`node selfcheck.mjs` 506 通过 / 0 失败（干净克隆 503/0，差 3 条是干净克隆没有
+  本机 persona.md）；`panel-render-check` 47 场景；新增 10 套回归单测；`release-audit` /
+  `release-smoke` / `release-upgrade` 全过。
+- **真机**（Windows，真登录账号）：card-share `--dry` 按 sec_uid 命中主私信对象
+  （launched→reused）；comment-mention-ui `--dry` 点选到目标 uid；im-send `--read`
+  15 条含 me/800/item；forward-pick 真采 4 源 ok、19 条候选；经主人同意真发一张卡
+  （7721252120120545786）→ `sent:true`，回读 before 0→after 1，独立 `--read` 最新 me/800 对得上。
+
 ## 0.7.12 — 2026-12-18（扫码登录收尾 · Issue #11）
 
 - **不再把「还没扫码」误报成「卡在短信验证」**：登录弹层本身带着「验证码登录」
