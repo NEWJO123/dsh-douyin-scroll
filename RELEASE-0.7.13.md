@@ -47,6 +47,10 @@
   - 经主人同意真发一张卡（7721252120120545786）→ `sent:true`，readback before 0→after 1，
     独立 `--read` 最新一条 `from:"me", awe:800, item:"7721252120120545786"` 对得上
   - `comment-api` 顶层评论真发成功（拿到 cid；placement 回读未核实—热评 3 页没看到，随后已删）
+  - 真 @ 发布：`attempted:true, published:true, visible:false` → `outcome_unknown`（按新规则不算成功、不重发）
+  - 全链（新代码 + 真 headless + 真 Cookie，temp 家目录、`autoSend=false`）：86 秒完成，
+    候选 3 → 推荐 1 → 报告更新 → 状态清回；prep 1 秒超时覆盖 → failed、不启模型、写失败记录；
+    25 分钟 stale roundActive 启动自动解除；`/config` 路由隔离跑通（Origin 403 / mutate / 失败不改本地 / 删空写 []）
 - **没在真机验证的**：其它账号扫码登录（未做，如实说明）
 
 ## 怎么升级

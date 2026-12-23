@@ -39,6 +39,10 @@
   15 条含 me/800/item；forward-pick 真采 4 源 ok、19 条候选；经主人同意真发一张卡
   （7721252120120545786）→ `sent:true`，回读 before 0→after 1，独立 `--read` 最新 me/800 对得上。
   comment-api 顶层评论真发成功（拿到 cid；placement 回读未核实，随后已删）。
+- **真机全链（0.7.13 新代码 + 真 headless + 真 Cookie，temp 家目录、autoSend=false）**：
+  一轮 86 秒跑完（候选 3 → 推荐 1 → 报告更新 → 状态清回）；prep 1 秒超时覆盖 → failed、
+  不启模型、写 failed-<日期>.md、状态清回；25 分钟 stale roundActive 启动自动解除；
+  /config 路由隔离跑通（跨站 Origin 403、删除先 mutate、表单失败本地不改、删空写 []）。
 
 ## 0.7.12 — 2026-12-18（扫码登录收尾 · Issue #11）
 
