@@ -235,14 +235,14 @@ try {
         var row=b, sec='';
         for(var i=0;i<6 && row;i++){ var s=secOf(row); if(s){sec=s;break} row=row.parentElement; }
         if(!sec) return;
-        // 昵称只用于显示：在行里找最短的叶子文本（排除「分享」和空串）
-        var names=Array.prototype.slice.call(row.querySelectorAll('div,span,p')).filter(function(e){
-          if(e.children.length || !visible(e)) return false;
-          var t=(e.innerText||'').trim();
-          return t && t!=='分享' && t.length<=30;
-        }).map(function(e){return (e.innerText||'').trim()});
-        names.sort(function(a,b){return a.length-b.length});
-        out.push({ nick: names[0]||'', sec_uid: sec,
+        // 昵称只用于显示：从按钮往上找第一段"不只是分享"的行文本，取第一个词
+        var label='';
+        for(var up=b,d=0;up && d<8;up=up.parentElement,d++){
+          var tx=(up.innerText||'').replace(/\\s+/g,' ').trim();
+          if(tx && tx!=='分享' && tx.length<=120){ label=tx; break; }
+        }
+        var nick=String(label.split(' ')[0]||'').replace(/分享/g,'').trim().slice(0,30);
+        out.push({ nick: nick, sec_uid: sec,
           btn:{x:Math.round(r.x+r.width/2), y:Math.round(r.y+r.height/2), w:Math.round(r.width), h:Math.round(r.height)} });
       });
       return JSON.stringify({candidates: out});
