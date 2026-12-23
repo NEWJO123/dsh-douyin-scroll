@@ -1095,6 +1095,11 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
       // 「评论区 @ 提醒」（0.5.9）：开关 = 总闸，atPeers 多选 = 范围；会话列表只读一次
       // 聊天盯梢间隔的输入草稿（2026-10-24）
       const [cwSecDraft, setCwSecDraft] = React.useState(null)
+      // ⭐ 四个 select 的草稿：保存失败时保持用户选的项，不弹回旧值
+      const [chatTargetDraft, setChatTargetDraft] = React.useState(null)
+      const [chatSessionDraft, setChatSessionDraft] = React.useState(null)
+      const [reportLevelDraft, setReportLevelDraft] = React.useState(null)
+      const [notifyModeDraft, setNotifyModeDraft] = React.useState(null)
       // Issue #24：可投递的 DSH 会话列表（面板下拉用，不再让人手填裸 ID）
       const [cwSessions, setCwSessions] = React.useState([])
       // dsh 入口路径（输入框草稿）—— 2026-10-23 加，见「出问题了？」卡片
@@ -1489,13 +1494,28 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
         const seconds = Math.max(10, Math.min(Number(cwSecDraft) || 30, 300))
         if (await patch({ chatWatchSec: seconds }, '聊天检查间隔已保存')) setCwSecDraft(null)
       }
+      const saveChatTarget = async (target) => {
+        setChatTargetDraft(target)
+        if (await patch({ chatWatchTarget: target }, '消息接收会话已保存')) setChatTargetDraft(null)
+      }
+      const saveReportLevel = async (value) => {
+        setReportLevelDraft(value)
+        if (await patch({ reportLevel: value }, '日报详细程度已保存')) setReportLevelDraft(null)
+      }
+      const saveNotifyMode = async (value) => {
+        setNotifyModeDraft(value)
+        if (await patch({ notifyMode: value }, '通知方式已保存')) setNotifyModeDraft(null)
+      }
       /** Issue #24：选择指定会话（空 = 自动/当前前台） */
       const saveChatSession = async (id) => {
+        setChatSessionDraft(id)
         const clean = String(id || '').trim()
         const body = clean
           ? { chatWatchSessionId: clean }
           : { chatWatchSessionId: '', __clearKeys: ['chatWatchSessionId'] }
-        await patch(body, clean ? '消息将投递到指定会话（找不到会退回前台）' : '消息投递改回自动（当前前台）')
+        const ok = await patch(body, clean ? '消息将投递到指定会话（找不到会退回前台）' : '消息投递改回自动（当前前台）')
+        if (ok) setChatSessionDraft(null)
+        return ok
       }
 
       /** 0.5.5 私信对象列表：点选 = 追加进 dmPeers（去重），不再覆盖单值 */
@@ -2060,11 +2080,11 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
                     onChange: (event) => setCwSecDraft(event.target.value), onBlur: saveChatInterval,
                     onKeyDown: (event) => { if (event.key === 'Enter') { event.preventDefault(); saveChatInterval() } } }),
                   h('label', { htmlFor: 'dy-chat-target' }, '新消息交给'),
-                  h('select', { id: 'dy-chat-target', 'data-dy-input': '', disabled: Boolean(busy), value: cfg.chatWatchTarget || 'lead',
-                    onChange: (event) => patch({ chatWatchTarget: event.target.value }, '消息接收会话已保存') },
+                  h('select', { id: 'dy-chat-target', 'data-dy-input': '', disabled: Boolean(busy), value: chatTargetDraft !== null ? chatTargetDraft : (cfg.chatWatchTarget || 'lead'),
+                    onChange: (event) => saveChatTarget(event.target.value) },
                     h('option', { value: 'lead' }, '前台会话'), h('option', { value: 'duty' }, '值班小鱼')),
                   h('label', { htmlFor: 'dy-chat-session' }, '指定会话（可选）'),
-                  h('select', { id: 'dy-chat-session', 'data-dy-input': '', disabled: Boolean(busy), value: cfg.chatWatchSessionId || '',
+                  h('select', { id: 'dy-chat-session', 'data-dy-input': '', disabled: Boolean(busy), value: chatSessionDraft !== null ? chatSessionDraft : (cfg.chatWatchSessionId || ''),
                     onChange: (event) => saveChatSession(event.target.value) },
                     h('option', { value: '' }, '自动（当前前台）'),
                     cfg.chatWatchSessionId && !cwSessions.some((s) => s.id === cfg.chatWatchSessionId)
@@ -2231,12 +2251,12 @@ button[data-dy-groupbtn][data-open]{color:var(--dsw-alias-label-secondary,#c9ccd
                 h('div', { 'data-dy-sub': '' }, '合适才推荐，不凑满。手动与自动结果都加入今日推荐。'),
                 h('div', { 'data-dy-output-fields': '' },
                   h('label', { 'data-dy-pref-field': '' }, h('span', null, '日报详细程度'),
-                    h('select', { 'data-dy-input': '', value: String(cfg.reportLevel || 'full'), disabled: Boolean(busy),
-                      onChange: (e) => patch({ reportLevel: e.target.value }, '日报详细程度已保存') },
+                    h('select', { 'data-dy-input': '', value: reportLevelDraft !== null ? reportLevelDraft : String(cfg.reportLevel || 'full'), disabled: Boolean(busy),
+                      onChange: (e) => saveReportLevel(e.target.value) },
                       h('option', { value: 'full' }, '完整 · 推荐理由与说明'), h('option', { value: 'brief' }, '简短 · 每条一两行'), h('option', { value: 'off' }, '不写日报'))),
                   h('label', { 'data-dy-pref-field': '' }, h('span', null, '通知方式'),
-                    h('select', { 'data-dy-input': '', value: String(cfg.notifyMode || 'toast'), disabled: Boolean(busy),
-                      onChange: (e) => patch({ notifyMode: e.target.value }, '通知方式已保存') },
+                    h('select', { 'data-dy-input': '', value: notifyModeDraft !== null ? notifyModeDraft : String(cfg.notifyMode || 'toast'), disabled: Boolean(busy),
+                      onChange: (e) => saveNotifyMode(e.target.value) },
                       h('option', { value: 'toast' }, st.toastSupported === false ? 'Windows 通知（这个平台收不到）' : 'Windows 通知'),
                       h('option', { value: 'file' }, '仅保存文件'),
                       h('option', { value: 'webhook' }, 'Webhook'), h('option', { value: 'both' }, 'Windows 通知与 Webhook')),

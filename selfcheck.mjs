@@ -1615,7 +1615,7 @@ try {
   /* ── ⑦j 值班那一轮不许改设置（改了就点名） + 文本字段能被明确清空 ──
    * 🔴 2026-11-06 真事：那一轮的模型直接改了 config.json（autoSend/mentionName）。
    */
-  if (/const reportCfgMutation = /.test(idx) && /reportCfgMutation\(cfgBeforeSpawn\)/.test(idx)) ok('一轮跑完会比对该轮有没有偷改设置（改了在日志里点名）')
+  if (/const reportCfgMutation = /.test(idx) && /reportCfgMutation\(cfgBeforeSpawn, cfgWriteAtBeforeSpawn\)/.test(idx)) ok('一轮跑完会比对该轮有没有偷改设置（改了在日志里点名）')
   else bad('不比对该轮有没有改设置 —— 模型悄悄打开 autoSend 也不会有人知道')
   if (/const cfgBeforeSpawn = cfgSnapshot\(\)/.test(idx)) ok('开跑前先记下 config.json 原文（不然无从比对）')
   else bad('开跑前没记 config.json —— 比对会永远"没变"')

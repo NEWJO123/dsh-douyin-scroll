@@ -9,7 +9,7 @@
 
 ---
 
-## 0.7.13 — 2026-12-23（三批彻底修复 + 真机复验）
+## 0.7.13 — 2026-12-23（三批修复 + 真机复验）
 
 - **批次一 · 发错人/重复/假成功**：`lib/peers.mjs` 统一目标解析（MCP 的 `to`/`to_id`
   不再各自兜底）；`card-share` 按 `--to-id` 的 sec_uid identity-first 定位并回读三态
@@ -25,7 +25,10 @@
   --mark-not-sent` 出口；C-3 全部 `child.kill` → `killTree`；C-4 receipt-first；C-5 prep 失败
   toast + 窗口 10 分钟退避；C-6 config 损坏先 `.corrupt-*` 备份拒绝覆盖 / readBody 400 /
   persona 只认显式 `text:""`；C-7 Chrome 端口 profile 归属校验。
-- **验证**：`node selfcheck.mjs` 506 通过 / 0 失败（干净克隆 503/0，差 3 条是干净克隆没有
+- **补漏（二轮）**：四个 select 草稿（保存失败不弹回）；写接口 Origin 校验（跨站 POST 403）；
+  forward-pick 原子写（临时文件 + os.replace）；`cfgDiskAuthority` 用完复位；
+  `reportCfgMutation` 去误报（键序无关 + 本轮自有写入不背锅）。
+- **验证**：`node selfcheck.mjs` 508 通过 / 0 失败（干净克隆 505/0，差 3 条是干净克隆没有
   本机 persona.md）；`panel-render-check` 47 场景；新增 10 套回归单测；`release-audit` /
   `release-smoke` / `release-upgrade` 全过。
 - **真机**（Windows，真登录账号）：card-share `--dry` 按 sec_uid 命中主私信对象

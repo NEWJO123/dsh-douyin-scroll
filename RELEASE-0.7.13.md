@@ -1,6 +1,6 @@
 # v0.7.13
 
-## 0.7.13 — 2026-12-23（三批彻底修复 + 真机复验）
+## 0.7.13 — 2026-12-23（三批修复 + 真机复验）
 
 ## 🔴 修了什么
 
@@ -30,7 +30,9 @@
 
 ## ✅ 验证
 
-- `node selfcheck.mjs`：**506 通过 / 0 失败**（干净克隆 503/0）
+- **补漏（二轮）**：四个 select 草稿、写接口 Origin 校验、forward-pick 原子写、
+  `cfgDiskAuthority` 复位、`reportCfgMutation` 去误报
+- `node selfcheck.mjs`：**508 通过 / 0 失败**（干净克隆 505/0）
 - `tools/panel-render-check.mjs`：47 个场景通过
 - 新增 10 套回归单测（peers / process / send-result / comment-placement / card-target /
   comment-send / run-record / state / forward-pick / run-status）

@@ -895,6 +895,19 @@ await scenario('2-1 空候选轮：面板显示「本轮没有候选」而不是
   assert.match(h.text(h.area('run')), /本轮没有候选/)
   h.dispose()
 })
+await scenario('select 草稿：保存失败保持选中不弹回，成功后正常落库', async () => {
+  const h = harness(); await h.flush(); await h.click('运行偏好')
+  const find = (value) => h.nodes(h.area('prefs')).find((n) => n.tag === 'select' && h.nodes(n).some((o) => o.props?.value === value))
+  const sel = find('brief'); assert.ok(sel)
+  h.data.configError = true
+  await sel.props.onChange({ target: { value: 'brief' } }); await h.flush()
+  assert.equal(find('brief').props.value, 'brief', '保存失败后 select 保持草稿选中')
+  assert.match(h.text(h.area('prefs')), /保存失败/)
+  h.data.configError = false
+  await find('brief').props.onChange({ target: { value: 'brief' } }); await h.flush()
+  assert.equal(h.config.reportLevel, 'brief')
+  h.dispose()
+})
 
 console.log(`\n渲染检查：${passed} 个场景通过${process.exitCode ? '，存在失败' : ''}`)
 

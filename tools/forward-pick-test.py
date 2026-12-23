@@ -175,10 +175,20 @@ def test_missing_cookie_structured():
     print("  ok 没登录 => exit 2 + stage=cookie")
 
 
+def test_atomic_write_no_leftover_tmp():
+    p = os.path.join(HOME, "atomic-test.json")
+    fp.atomic_write(p, '{"x":1}')
+    assert Path(p).read_text(encoding="utf-8") == '{"x":1}'
+    left = [n for n in os.listdir(HOME) if ".tmp." in n]
+    assert not left, left
+    print("  ok atomic_write 无 tmp 残留（并发读者不会读到半截）")
+
+
 if __name__ == "__main__":
     test_all_sources_fail()
     test_all_sources_network_error()
     test_partial_failure()
     test_success_but_empty_candidates()
     test_missing_cookie_structured()
+    test_atomic_write_no_leftover_tmp()
     print("forward-pick-test: 全部通过")

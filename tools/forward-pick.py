@@ -137,6 +137,21 @@ def load_keywords():
         return []
 
 
+def atomic_write(path, text):
+    """原子写（临时文件 + os.replace）：并发读者不会读到半截 JSON / md。"""
+    tmp = "%s.tmp.%d.%d" % (path, os.getpid(), int(time.time() * 1000))
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+
+
 def tags_of(a):
     """话题 / 话题标签：cha_list 优先，text_extra 兜底（接口两种形态都出现过）。"""
     out = []
@@ -315,16 +330,16 @@ def main():
         print("    %s" % r["share_url"])
 
     os.makedirs(os.path.dirname(OUT_MD), exist_ok=True)
-    with open(OUT_JSON, "w", encoding="utf-8") as f:
-        json.dump({"ok": True, "meta": meta, "sources": meta, "candidates": len(rows),
-                   "rows": top, "dropped": dropped, "thresholds": limits}, f, ensure_ascii=False, indent=1)
-    with open(OUT_MD, "w", encoding="utf-8") as f:
-        f.write("# 转发清单 %s\n\n" % datetime.now(CST).strftime("%Y-%m-%d %H:%M"))
-        for i, r in enumerate(top, 1):
-            f.write("### %s\n" % r["aweme_id"])
-            f.write("- %s\n" % r["desc"])
-            f.write("- %s · %ss · 赞%s 评%s 藏%s\n" % (r["author"], r["duration_s"], fmts(r["digg"]), fmts(r["comment"]), fmts(r["collect"])))
-            f.write("- %s\n\n" % r["share_url"])
+    atomic_write(OUT_JSON, json.dumps({"ok": True, "meta": meta, "sources": meta, "candidates": len(rows),
+                                      "rows": top, "dropped": dropped, "thresholds": limits},
+                                     ensure_ascii=False, indent=1))
+    md = ["# 转发清单 %s\n\n" % datetime.now(CST).strftime("%Y-%m-%d %H:%M")]
+    for i, r in enumerate(top, 1):
+        md.append("### %s\n" % r["aweme_id"])
+        md.append("- %s\n" % r["desc"])
+        md.append("- %s · %ss · 赞%s 评%s 藏%s\n" % (r["author"], r["duration_s"], fmts(r["digg"]), fmts(r["comment"]), fmts(r["collect"])))
+        md.append("- %s\n\n" % r["share_url"])
+    atomic_write(OUT_MD, "".join(md))
     print("\n清单 -> %s" % OUT_MD)
 
     # ⭐ 2026-11-11（挖坑坐实）：forward 清单每轮一个文件、永不清理 —— 一年约 1000 个。

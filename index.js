@@ -50,6 +50,8 @@ import { createCommentSender } from './lib/comment-send.mjs'
 import { resolveTarget, normalizePeers, removePeers, migrateLegacyPeers, cleanPeer, matchesPeer } from './lib/peers.mjs'
 import { normalizeSendResult } from './lib/send-result.mjs'
 import { spawnCapture as spawnCaptureLib, killTree } from './lib/process.mjs'
+import { isOriginAllowed } from './lib/http-guard.mjs'
+import { diffConfigText } from './lib/config-diff.mjs'
 import { createDmReplyService, generateDmReply, loadReplyPersona } from './lib/dm-reply.mjs'
 import { createCommentAiReplyService, createCommentEvidenceCache, generateCommentReply } from './lib/comment-ai-reply.mjs'
 import { setupFiles, probeImports, PY_IMPORT_PROBE, PY_PACKAGES } from './lib/setup-health.mjs'
@@ -604,21 +606,22 @@ export function apply(ctx, config) {
     const mtime = cfgFileMtime()
     const diskChanged = cfgMtimeSeen !== null && mtime !== cfgMtimeSeen
     const localWrite = cfgLocalWriteAt > 0 && Date.now() - cfgLocalWriteAt < 3000
+    const diskAuthority = cfgDiskAuthority   // 上一拍留下的一次性优先（用完即清，不能永久 disk-wins）
     cfgMtimeSeen = mtime
     if (diskChanged) log('配置：检测到 config.json 被外部修改，已按磁盘值重读（Issue #23）')
-    if (diskChanged) cfgDiskAuthority = true
     // fresh=true：不吃 3 秒 describe 缓存，拿到 settings.update/mutate 之后的最新值
     const row = settingsDesc(true)
-    if (!row) return clampPatch(saved)
+    if (!row) { cfgDiskAuthority = false; return clampPatch(saved) }
     const live = normalize(row.value || {}, { ...DEFAULTS })
     const out = mergeLiveConfig({
       saved,
       live,
       user: row.user || {},
       defaults: DEFAULTS,
-      diskChanged: diskChanged || localWrite || cfgDiskAuthority,
+      diskChanged: diskChanged || localWrite || diskAuthority,
       diskWins: DISK_WINS,
     })
+    cfgDiskAuthority = false   // ⭐ 用完就复位：否则一次外部改盘会把表单永久压死
     return clampPatch(out)
   }
   const cfg = loadCfg()
@@ -3508,15 +3511,19 @@ const TRANSIENT_RE = /请求被拦截|Illegal API invocation|unapproved channel|
    */
   const SENSITIVE_CFG = ['autoSend', 'autoComment', 'commentExecutor', 'mentionName', 'commentPerDay', 'chatWatch']
   const cfgSnapshot = () => { try { return readFileSync(cfgFile, 'utf8') } catch { return null } }
-  const reportCfgMutation = (before) => {
+  const reportCfgMutation = (before, writeAt = -1) => {
     try {
       if (before == null) return
       const now = cfgSnapshot()
       if (now == null || now === before) return
-      const a = readJson(cfgFile, {}) || {}
-      let b = {}
-      try { b = JSON.parse(before) || {} } catch { b = {} }
-      const changed = Object.keys({ ...a, ...b }).filter((k) => JSON.stringify(a[k]) !== JSON.stringify(b[k]))
+      // ⭐ 误报修复 1：轮次期间插件自己/设置页也写过盘（cfgSelfWriteAt 变过）⇒ 不能归咎于模型
+      if (writeAt >= 0 && cfgSelfWriteAt !== writeAt) {
+        log('设置比对：本轮期间有插件自己的配置写入，跳过「设置被这一轮改动」判断（避免误报）')
+        return
+      }
+      // ⭐ 误报修复 2：键序无关的值比较（JSON.stringify 对键序敏感）
+      const { ok: diffOk, changed } = diffConfigText(before, now)
+      if (!diffOk) return
       if (!changed.length) return
       const hot = changed.filter((k) => SENSITIVE_CFG.includes(k))
       log(`⚠️ 设置被这一轮改动了：${changed.join('、')}${hot.length ? `（敏感：${hot.join('、')}）` : ''} —— 已保留现状，主人看一眼`)
@@ -3982,6 +3989,7 @@ let transientRetries = 0
            *    必须先于它拍，否则 probe 阶段改的 config.json 会被当成「跑前原文」漏检。
            */
           const cfgBeforeSpawn = cfgSnapshot()
+          const cfgWriteAtBeforeSpawn = cfgSelfWriteAt
           const route = await resolveHeadlessRoute(dsh)
           const overlay = ensureOverlay(round.id, route)
           const args = [...dsh.args, '--profile', cfg.headlessProfile || 'headless']
@@ -4088,7 +4096,7 @@ let transientRetries = 0
             petSay(outcome.phase === 'completed' ? '这轮挑完啦，结果已经记下了～' : '这轮结果还没有全部确认，主人看一下记录呀')
             if (outcome.phase === 'completed') ensureDailyReport(outcome, round.day)
             else if (outcome.phase !== 'empty') writeFailureRecord(code, round.day)
-            reportCfgMutation(cfgBeforeSpawn)
+            reportCfgMutation(cfgBeforeSpawn, cfgWriteAtBeforeSpawn)
             rotateLogIfBig()
             try {
               const st = readJson(dutyStateFile, {})
@@ -5286,14 +5294,13 @@ let transientRetries = 0
   //    响应体根本到不了页面 ⇒ 主人看到的就是"点了没反应"。
   //    ⚠️ 实测证据：带 Origin 头请求 /pet/diary，响应里一条 CORS 头都没有。
   //    只对**本机回环**放开（不写 *），别把接口摊给外部网页。
-  const ALLOWED_ORIGIN_RE = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i
   const applyCors = (req, res) => {
     const origin = String(req?.headers?.origin || '')
     res.setHeader('vary', 'Origin')
     res.setHeader('access-control-allow-methods', 'GET,POST,OPTIONS')
     res.setHeader('access-control-allow-headers', 'content-type')
     res.setHeader('access-control-max-age', '600')
-    if (ALLOWED_ORIGIN_RE.test(origin)) res.setHeader('access-control-allow-origin', origin)
+    if (origin && isOriginAllowed(origin)) res.setHeader('access-control-allow-origin', origin)
   }
   const sendJson = (res, code, obj) => {
     res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' })
@@ -5497,6 +5504,10 @@ let transientRetries = 0
       return res.end()
     }
     const path = url.pathname
+    // ⭐ 写接口 Origin 校验：跨站页面的 POST 直接 403（CORS 响应头挡不住请求被执行）
+    if (req.method === 'POST' && !isOriginAllowed(req?.headers?.origin)) {
+      return sendJson(res, 403, { ok: false, error: 'Origin 不被允许' })
+    }
     if (req.method === 'GET' && path === '/api/douyin-duty/status') return sendJson(res, 200, status())
     if (req.method === 'GET' && path === '/api/douyin-duty/progress') {
       const running = dutyRunning || roundBusyInState()
